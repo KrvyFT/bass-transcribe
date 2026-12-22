@@ -357,6 +357,90 @@ class WorkflowTests(unittest.TestCase):
             flagged_bars = [m['measure'] for m in report['flagged_measures']]
             self.assertIn(2, flagged_bars)
 
+    def test_multi_tempo_meter_key_and_anchors_end_to_end(self):
+        """Verify shared timeline.py + analyze_bass + slice_audition + build_bass_score + render_ab
+        across tempo_changes (with at_seconds anchor), meter_changes, and key_changes."""
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            sr = 22050
+            # Bar 1: 4/4 @ 120 BPM (2.0s) starting at 0.10s -> [0.10, 2.10], E1 (MIDI 28)
+            # Bar 2: 3/4 @ 180 BPM (1.0s) anchored at 2.25s (0.15s fermata/pause!) -> [2.25, 3.25], Bb1 (MIDI 34, key_fifths=-2)
+            # Bar 3: 4/4 @ 180 BPM (1.333s) -> [3.25, 4.583], F#1 (MIDI 30, key_fifths=+2)
+            dur = 4.8
+            y = np.zeros(int(dur * sr), dtype=np.float32)
+            for t0, t1, f0 in [(0.10, 2.02, 41.203), (2.25, 3.18, 58.270), (3.25, 4.50, 46.249)]:
+                s0, s1 = int(t0 * sr), int(t1 * sr)
+                t = np.arange(s1 - s0, dtype=np.float32) / sr
+                y[s0:s1] += 0.55 * (np.sin(2 * math.pi * f0 * t) + 0.65 * np.sin(4 * math.pi * f0 * t))
+            wav_p = d / 'multi.wav'
+            with wave.open(str(wav_p), 'wb') as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr)
+                wf.writeframes((np.clip(y, -0.99, 0.99) * 32767).astype(np.int16).tobytes())
+
+            tmap_p = d / 'tempo_map.json'
+            tmap_p.write_text(json.dumps({
+                'bpm': 120,
+                'time_signature': [4, 4],
+                'key_fifths': 0,
+                'first_downbeat': 0.10,
+                'tempo_changes': [{'measure': 2, 'bpm': 180, 'at_seconds': 2.25}],
+                'meter_changes': [{'measure': 2, 'time_signature': [3, 4]}, {'measure': 3, 'time_signature': [4, 4]}],
+                'key_changes': [{'measure': 2, 'key_fifths': -2}, {'measure': 3, 'key_fifths': 2}],
+            }))
+            grid_p = d / 'work' / 'grid.json'
+            p_an = script('analyze_bass.py', wav_p, '--tempo-map', tmap_p, '--out', grid_p)
+            self.assertEqual(p_an.returncode, 0, p_an.stderr)
+            grid = json.loads(grid_p.read_text())
+            b2 = next(b for b in grid['bars'] if b['measure'] == 2)
+            b3 = next(b for b in grid['bars'] if b['measure'] == 3)
+            self.assertAlmostEqual(b2['start_sec'], 2.25, places=3)
+            self.assertEqual(b2['sig'], [3, 4])
+            self.assertEqual(b2['key_fifths'], -2)
+            self.assertAlmostEqual(b3['start_sec'], 3.25, places=3)
+            self.assertEqual(b3['key_fifths'], 2)
+            self.assertGreaterEqual(len(grid['sync_points_44100']), 2)
+
+            p_sl = script('slice_audition.py', wav_p, '--grid', grid_p, '--out-dir', d / 'work' / 'chunks')
+            self.assertEqual(p_sl.returncode, 0, p_sl.stderr)
+            self.assertTrue((d / 'work' / 'chunks' / 'manifest.json').is_file())
+
+            ev_p = d / 'work' / 'events.json'
+            ev_p.write_text(json.dumps({
+                'bpm': 120,
+                'time_signature': [4, 4],
+                'key_fifths': 0,
+                'first_downbeat': 0.10,
+                'tuning': 'EADG',
+                'tempo_changes': [{'measure': 2, 'bpm': 180, 'at_seconds': 2.25}],
+                'meter_changes': [{'measure': 2, 'time_signature': [3, 4]}, {'measure': 3, 'time_signature': [4, 4]}],
+                'key_changes': [{'measure': 2, 'key_fifths': -2}, {'measure': 3, 'key_fifths': 2}],
+                'events': [
+                    {'measure': 1, 'beat': 1, 'duration': 4, 'midi': 28, 'string': 4, 'fret': 0},
+                    {'measure': 2, 'beat': 1, 'duration': 3, 'midi': 34, 'string': 3, 'fret': 1},  # Bb1 -> alter -1
+                    {'measure': 3, 'beat': 1, 'duration': 4, 'midi': 30, 'string': 4, 'fret': 2},  # F#1 -> alter +1
+                ],
+            }))
+            out_score = d / 'score'
+            p_sc = script('build_bass_score.py', ev_p, '--out', out_score)
+            self.assertEqual(p_sc.returncode, 0, p_sc.stderr)
+            root = ET.parse(out_score.with_suffix('.musicxml'))
+            self.assertEqual(int(root.find('.//measure[@number="2"]/attributes/key/fifths').text), -2)
+            self.assertEqual(int(root.find('.//measure[@number="3"]/attributes/key/fifths').text), 2)
+            # Dynamic enharmonic spelling: Bb in Bar 2 (alter -1), F# in Bar 3 (alter +1)
+            self.assertEqual(int(root.find('.//measure[@number="2"]/note/pitch/alter').text), -1)
+            self.assertEqual(int(root.find('.//measure[@number="3"]/note/pitch/alter').text), 1)
+            # MIDI contains key signature meta event FF 59 02
+            mid_bytes = out_score.with_suffix('.mid').read_bytes()
+            self.assertIn(b'\xff\x59\x02\xfe\x00', mid_bytes)
+            self.assertIn(b'\xff\x59\x02\x02\x00', mid_bytes)
+
+            p_ab = script('render_ab.py', ev_p, '--grid', grid_p, '--out-dir', d / 'work' / 'ab')
+            self.assertEqual(p_ab.returncode, 0, p_ab.stderr)
+            rep = json.loads((d / 'work' / 'ab' / 'report.json').read_text())
+            self.assertEqual(rep['flagged_measure_count'], 0, f'Expected 0 flagged measures with anchor, got {rep["flagged_measures"]}')
+            self.assertGreaterEqual(len(rep['sync_points_44100']), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

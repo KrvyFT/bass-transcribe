@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Zero-SoundFont bass synthesizer & stereo A/B verification tool for gpt6.3a auditory closed-loop review.
 
-1. Synthesizes work/events.json directly with a harmonic electric bass model (slides, slap/pop, ghost, staccato, chords).
-2. Aligns synthesized audio against work/bass.wav using --grid / --downbeat.
-3. Exports stereo A/B WAVs (Left = original isolated bass, Right = synthesized score + light beat click),
-   both full-track and 8-bar chunks so gpt6.3a can hear pitch clashes, octave mismatches, or rest bleed instantly.
-4. Outputs an objective per-measure acoustic discrepancy report (missed attacks, sustain over silence, pitch clashes).
+Supports multi-tempo (tempo_changes with optional at_seconds anchors), multi-meter (meter_changes),
+multi-key (key_changes), and pickup bars via shared timeline.py.
+Also emits sync_points_44100 in report.json for Guitar Pro 8 BackingTrack alignment.
 """
 import argparse, json, math, os, sys, wave
 from fractions import Fraction
@@ -30,12 +28,8 @@ def _ensure_audio_venv() -> None:
 
 
 _ensure_audio_venv()
-
-D = 960
-
-
-def _ticks(n) -> int:
-    return int(Fraction(str(n)).limit_denominator(960) * D)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timeline as tl  # noqa: E402
 
 
 def write_wav_pcm16(path: Path, data, sr: int) -> None:
@@ -52,88 +46,26 @@ def write_wav_pcm16(path: Path, data, sr: int) -> None:
 
 
 def build_score_schedule(obj: dict, anchor_sec: float = 0.0):
-    """Map measures, beats, and events to absolute seconds (measure 1 downbeat = anchor_sec)."""
-    bpm0 = float(obj['bpm'])
-    sig0 = obj['time_signature']
-    pickup_beats = float(obj.get('pickup_beats', 0.0) or 0.0)
-    pickup_ticks = _ticks(pickup_beats) if pickup_beats > 0 else 0
-
-    meters = {1: sig0}
-    for c in obj.get('meter_changes', []):
-        meters[int(c['measure'])] = c['time_signature']
-    tempos = {1: bpm0}
-    for c in obj.get('tempo_changes', []):
-        tempos[int(c['measure'])] = float(c['bpm'])
-
-    events = obj.get('events', [])
-    max_m = max(
-        [1, int(obj.get('measure_count', 0)), *meters, *tempos]
-        + [int(e['measure']) for e in events if int(e['measure']) >= 1]
-    )
-
-    # Measure 1 starts at tick = pickup_ticks, which corresponds to time = anchor_sec
-    starts = [0]
-    m_nums = []
-    sigs = []
-    bpms = []
-    cur_sig = sig0
-    cur_bpm = bpm0
-    if pickup_ticks > 0:
-        m_nums.append(0)
-        sigs.append(sig0)
-        bpms.append(bpm0)
-        starts.append(pickup_ticks)
-
-    for m in range(1, max_m + 1):
-        cur_sig = meters.get(m, cur_sig)
-        cur_bpm = tempos.get(m, cur_bpm)
-        m_nums.append(m)
-        sigs.append(cur_sig)
-        bpms.append(cur_bpm)
-        starts.append(starts[-1] + _ticks(Fraction(cur_sig[0] * 4, cur_sig[1])))
-
-    # Compute exact start/end seconds for each measure relative to measure 1 = anchor_sec
-    m_to_idx = {m: i for i, m in enumerate(m_nums)}
-    m1_idx = m_to_idx[1]
-    bar_sec_starts = [0.0] * (len(m_nums) + 1)
-    bar_sec_starts[m1_idx] = anchor_sec
-    for i in range(m1_idx, len(m_nums)):
-        dur_quarters = (starts[i + 1] - starts[i]) / D
-        bar_sec_starts[i + 1] = bar_sec_starts[i] + dur_quarters * (60.0 / bpms[i])
-    for i in range(m1_idx - 1, -1, -1):
-        dur_quarters = (starts[i + 1] - starts[i]) / D
-        bar_sec_starts[i] = bar_sec_starts[i + 1] - dur_quarters * (60.0 / bpms[i])
-
-    def tick_to_sec(tk: int) -> float:
-        # Piecewise linear across measures
-        if tk <= 0:
-            q = tk / D
-            return bar_sec_starts[0] + q * (60.0 / bpms[0])
-        for i in range(len(m_nums)):
-            if starts[i] <= tk < starts[i + 1]:
-                frac = (tk - starts[i]) / max(1, starts[i + 1] - starts[i])
-                return bar_sec_starts[i] + frac * (bar_sec_starts[i + 1] - bar_sec_starts[i])
-        over_q = (tk - starts[-1]) / D
-        return bar_sec_starts[-1] + over_q * (60.0 / bpms[-1])
+    bars_info = tl.build_timeline(obj, default_anchor_sec=anchor_sec)
+    b_map = {b['measure']: b for b in bars_info}
 
     scheduled = []
-    for e in events:
+    for e in obj.get('events', []):
         m = int(e['measure'])
-        idx = m_to_idx[m]
-        st_tk = starts[idx] + _ticks(Fraction(str(e['beat'])) - 1)
-        en_tk = st_tk + _ticks(e['duration'])
+        b = b_map[m]
+        st_tk = b['start_tick'] + tl.ticks(Fraction(str(e['beat'])) - 1)
+        en_tk = st_tk + tl.ticks(e['duration'])
         scheduled.append(
             dict(
                 e,
                 start_tick=st_tk,
                 end_tick=en_tk,
-                start_sec=tick_to_sec(st_tk),
-                end_sec=tick_to_sec(en_tk),
+                start_sec=tl.tick_to_sec(st_tk, bars_info),
+                end_sec=tl.tick_to_sec(en_tk, bars_info),
             )
         )
     scheduled.sort(key=lambda x: (x['start_tick'], x['midi']))
 
-    # Link previous note on same string for slide pitch-glide synthesis
     prev_by_str: dict[int, dict] = {}
     for ev in scheduled:
         st = ev.get('string')
@@ -145,17 +77,6 @@ def build_score_schedule(obj: dict, anchor_sec: float = 0.0):
         if st is not None:
             prev_by_str[st] = ev
 
-    bars_info = []
-    for i, m in enumerate(m_nums):
-        bars_info.append(
-            {
-                'measure': m,
-                'start_sec': bar_sec_starts[i],
-                'end_sec': bar_sec_starts[i + 1],
-                'sig': sigs[i],
-                'bpm': bpms[i],
-            }
-        )
     return bars_info, scheduled
 
 
@@ -173,11 +94,7 @@ def synth_bass_track(bars_info: list[dict], scheduled: list[dict], total_sec: fl
             continue
         tk = ev.get('tech', 'normal')
         dur = max(0.02, t1 - t0)
-        eff_dur = (
-            min(dur, 0.055) if tk == 'ghost'
-            else dur * 0.52 if tk == 'staccato'
-            else dur * 0.96
-        )
+        eff_dur = min(dur, 0.055) if tk == 'ghost' else (dur * 0.52 if tk == 'staccato' else dur * 0.96)
         s0 = max(0, int(round(t0 * sr)))
         s1 = min(n_total, int(round((t0 + eff_dur + 0.015) * sr)))
         n = s1 - s0
@@ -186,14 +103,11 @@ def synth_bass_track(bars_info: list[dict], scheduled: list[dict], total_sec: fl
         t = np.arange(n, dtype=np.float32) / sr
 
         if tk == 'ghost':
-            # Percussive muted string thump
             f_proxy = 440.0 * (2.0 ** ((ev['midi'] - 69.0) / 12.0))
             noise = rng.standard_normal(n).astype(np.float32)
-            # Simple 3-tap lowpass smoothing on noise
             noise = np.convolve(noise, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode='same')
             env = np.exp(-t * 65.0) * np.minimum(1.0, t / 0.003)
-            wave_seg = 0.42 * (0.65 * noise + 0.35 * np.sin(2.0 * math.pi * f_proxy * t)) * env
-            audio[s0:s1] += wave_seg.astype(np.float32)
+            audio[s0:s1] += (0.42 * (0.65 * noise + 0.35 * np.sin(2.0 * math.pi * f_proxy * t)) * env).astype(np.float32)
             continue
 
         f_target = 440.0 * (2.0 ** ((ev['midi'] - 69.0) / 12.0))
@@ -222,7 +136,6 @@ def synth_bass_track(bars_info: list[dict], scheduled: list[dict], total_sec: fl
             freq = freq * (1.0 + 0.008 * np.sin(2.0 * math.pi * 5.5 * t))
 
         phase = np.cumsum(2.0 * math.pi * freq / sr, dtype=np.float64)
-        # Rich electric bass harmonic spectrum so fundamentals AND octaves are crystal clear
         bright = 1.45 if tk in ('slap', 'pop', 'accent') else (0.75 if tk == 'palm_mute' else 1.0)
         harm_decay = np.exp(-t * (6.5 if tk == 'palm_mute' else 3.2))
         sig = (
@@ -254,8 +167,10 @@ def synth_bass_track(bars_info: list[dict], scheduled: list[dict], total_sec: fl
         for b in bars_info:
             if b['measure'] < 1:
                 continue
-            quarters = b['sig'][0] * 4.0 / b['sig'][1]
-            n_beats = max(1, int(round(quarters)))
+            if b['sig'][1] == 8 and b['sig'][0] >= 6 and b['sig'][0] % 3 == 0:
+                n_beats = b['sig'][0] // 3
+            else:
+                n_beats = max(1, int(round(b['quarters'])))
             step = (b['end_sec'] - b['start_sec']) / n_beats
             for bi in range(n_beats):
                 bt = b['start_sec'] + bi * step
@@ -270,7 +185,6 @@ def synth_bass_track(bars_info: list[dict], scheduled: list[dict], total_sec: fl
 
 
 def analyze_discrepancies(y_orig, sr: int, bars_info: list[dict], scheduled: list[dict], silence_db: float):
-    """Compare original isolated bass against score events measure-by-measure."""
     import librosa, numpy as np
 
     hop = 256
@@ -278,7 +192,6 @@ def analyze_discrepancies(y_orig, sr: int, bars_info: list[dict], scheduled: lis
     rms_db = librosa.amplitude_to_db(np.maximum(rms, 1e-10), ref=float(np.max(rms)) if np.max(rms) > 0 else 1.0)
     frame_t = librosa.frames_to_time(np.arange(len(rms_db)), sr=sr, hop_length=hop)
 
-    # Pitch trace at 11025Hz for semitone/octave clash detection
     sr_p = 11025
     y_p = librosa.resample(y_orig, orig_sr=sr, target_sr=sr_p)
     f0_l, prob_l, t_l = [], [], []
@@ -293,11 +206,8 @@ def analyze_discrepancies(y_orig, sr: int, bars_info: list[dict], scheduled: lis
         f0_l.extend(f0[keep])
         prob_l.extend(pr[keep])
         t_l.extend(tp[keep])
-    f0_arr = np.asarray(f0_l)
-    prob_arr = np.asarray(prob_l)
-    tp_arr = np.asarray(t_l)
+    f0_arr, prob_arr, tp_arr = np.asarray(f0_l), np.asarray(prob_l), np.asarray(t_l)
 
-    # Build frame-level score occupancy mask on frame_t
     score_active = np.zeros(len(frame_t), dtype=bool)
     for ev in scheduled:
         eff_end = ev['start_sec'] + (
@@ -321,11 +231,7 @@ def analyze_discrepancies(y_orig, sr: int, bars_info: list[dict], scheduled: lis
         missed_ratio = float(np.mean(aud_act & (~sc_act)))
         bleed_ratio = float(np.mean(sc_act & aud_sil))
 
-        # Check pitch alignment for non-ghost notes inside this measure
-        bar_evs = [
-            e for e in scheduled
-            if e['measure'] == b['measure'] and e.get('tech', 'normal') != 'ghost'
-        ]
+        bar_evs = [e for e in scheduled if e['measure'] == b['measure'] and e.get('tech', 'normal') != 'ghost']
         pitch_flags = []
         for ev in bar_evs:
             pm = (
@@ -338,17 +244,12 @@ def analyze_discrepancies(y_orig, sr: int, bars_info: list[dict], scheduled: lis
                 continue
             med_midi = float(librosa.hz_to_midi(float(np.median(f0_arr[pm]))))
             diff = round(med_midi - ev['midi'], 1)
-            # Flag non-zero semitone clash (ignoring +12st harmonic lock unless persistent, still note octave diff)
             pc_diff = abs((round(med_midi) - ev['midi']) % 12)
             pc_diff = min(pc_diff, 12 - pc_diff)
             if pc_diff >= 1:
-                pitch_flags.append(
-                    f'beat {ev["beat"]}: score MIDI {ev["midi"]} vs audio pYIN ~{round(med_midi)} ({diff:+.1f} st)'
-                )
+                pitch_flags.append(f'beat {ev["beat"]}: score MIDI {ev["midi"]} vs audio pYIN ~{round(med_midi)} ({diff:+.1f} st)')
             elif abs(abs(diff) - 12.0) <= 1.2 and round(med_midi) < ev['midi']:
-                pitch_flags.append(
-                    f'beat {ev["beat"]}: score MIDI {ev["midi"]} may be +1 octave too high (audio fundamental ~{round(med_midi)})'
-                )
+                pitch_flags.append(f'beat {ev["beat"]}: score MIDI {ev["midi"]} may be +1 octave too high (audio ~{round(med_midi)})')
 
         issues = []
         if missed_ratio >= 0.18:
@@ -364,6 +265,7 @@ def analyze_discrepancies(y_orig, sr: int, bars_info: list[dict], scheduled: lis
                     'measure': b['measure'],
                     'start_seconds': round(b0, 3),
                     'end_seconds': round(b1, 3),
+                    'effective_bpm': b['effective_bpm'],
                     'severity': severity,
                     'missed_audio_ratio': round(missed_ratio, 3),
                     'rest_bleed_ratio': round(bleed_ratio, 3),
@@ -379,7 +281,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('events', type=Path, help='Verified work/events.json')
     p.add_argument('--bass', type=Path, help='Original isolated bass WAV (defaults to source in --grid if present)')
-    p.add_argument('--grid', type=Path, default=Path('work/grid.json'), help='work/grid.json for downbeat alignment')
+    p.add_argument('--grid', type=Path, default=Path('work/grid.json'), help='work/grid.json for downbeat/anchor alignment')
     p.add_argument('--downbeat', type=float, help='Override measure 1 first downbeat in seconds')
     p.add_argument('--out-dir', type=Path, default=Path('work/ab'), help='Output directory for stereo A/B chunks & report')
     p.add_argument('--chunk-bars', type=int, default=8, help='Bars per stereo A/B verification chunk')
@@ -391,11 +293,21 @@ def main() -> None:
         obj = {'events': obj}
 
     grid = json.loads(a.grid.read_text()) if a.grid and a.grid.is_file() else {}
-    anchor = a.downbeat if a.downbeat is not None else float(grid.get('first_downbeat', 0.0))
+    # Inherit anchors / tempo_changes / meter_changes / key_changes from grid if omitted in events.json
+    for fld in ('tempo_changes', 'meter_changes', 'key_changes', 'anchors', 'pickup_beats'):
+        if fld not in obj and fld in grid:
+            obj[fld] = grid[fld]
+    if 'first_downbeat' not in obj and 'first_downbeat' in grid:
+        obj['first_downbeat'] = grid['first_downbeat']
+
+    anchor = a.downbeat if a.downbeat is not None else float(obj.get('first_downbeat', 0.0))
+    if a.downbeat is not None:
+        obj['first_downbeat'] = a.downbeat
     silence_db = float(grid.get('silence_gate_db', -38.0))
     bass_path = a.bass or (Path(grid['source']) if grid.get('source') else None)
 
     bars_info, scheduled = build_score_schedule(obj, anchor_sec=anchor)
+    sync_points = tl.compute_sync_points(bars_info, sample_rate=44100)
     score_end = max([b['end_sec'] for b in bars_info] + [0.5])
 
     sr = 22050
@@ -409,15 +321,11 @@ def main() -> None:
             y_orig = (y_orig / peak * 0.78).astype(np.float32)
         total_sec = max(len(y_orig) / sr, score_end)
         y_synth = synth_bass_track(bars_info, scheduled, total_sec, sr=sr, with_click=True)
-        if len(y_orig) < len(y_synth):
-            y_orig_pad = np.pad(y_orig, (0, len(y_synth) - len(y_orig)))
-        else:
-            y_orig_pad = y_orig[: len(y_synth)]
+        y_orig_pad = np.pad(y_orig, (0, len(y_synth) - len(y_orig))) if len(y_orig) < len(y_synth) else y_orig[: len(y_synth)]
 
         full_ab = a.out_dir / 'full_ab_stereo.wav'
         write_wav_pcm16(full_ab, np.stack([y_orig_pad, y_synth], axis=1), sr)
 
-        # Slice 8-bar stereo A/B chunks
         m_list = [b['measure'] for b in bars_info]
         lo_m, hi_m = min(m_list), max(m_list)
         if a.bars:
@@ -450,13 +358,14 @@ def main() -> None:
             'first_downbeat': anchor,
             'full_ab_stereo_wav': str(full_ab),
             'channel_layout': 'Left = original isolated bass, Right = synthesized score + subtle beat click',
+            'sync_points_44100': sync_points,
             'ab_chunks': chunk_files,
             'flagged_measure_count': len(flagged),
             'flagged_measures': flagged,
         }
         rep_path = a.out_dir / 'report.json'
         rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
-        print(f'{full_ab} ({len(chunk_files)} stereo A/B chunks in {a.out_dir})')
+        print(f'{full_ab} ({len(chunk_files)} stereo A/B chunks, {len(sync_points)} sync points in {a.out_dir})')
         if flagged:
             print(f'Acoustic A/B check flagged {len(flagged)} measure(s) to re-listen:')
             for item in flagged[:10]:
@@ -464,7 +373,6 @@ def main() -> None:
         else:
             print('Acoustic A/B check: 0 flagged measures (still verify key sections by ear in stereo A/B chunks).')
     else:
-        # Standalone synthesis preview when original bass WAV is not passed
         y_synth = synth_bass_track(bars_info, scheduled, score_end + 0.2, sr=sr, with_click=False)
         preview = a.out_dir / 'synth_preview.wav'
         write_wav_pcm16(preview, y_synth, sr)

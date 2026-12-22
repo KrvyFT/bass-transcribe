@@ -228,12 +228,20 @@ def load(path: Path, args):
             raise ValueError('invalid tempo change')
         tempos[m] = v
 
+    keys = {1: int(obj.get('key_fifths', 0))}
+    for c in obj.get('key_changes', []):
+        m = int(c['measure'])
+        kf = int(c['key_fifths'])
+        if m < 1 or not -7 <= kf <= 7:
+            raise ValueError(f'invalid key change: {c}')
+        keys[m] = kf
+
     sections = {}
     for s in obj.get('sections', []):
         sections[int(s['measure'])] = str(s['label'])
 
     max_measure = max(
-        [1, int(obj.get('measure_count', 0)), *meters, *tempos, *sections]
+        [1, int(obj.get('measure_count', 0)), *meters, *tempos, *keys, *sections]
         + [int(e['measure']) for e in events if int(e['measure']) >= 1]
     )
     if max_measure > 10000:
@@ -242,28 +250,35 @@ def load(path: Path, args):
     # Build measure timeline: measure_nums[idx] maps to [starts[idx], starts[idx+1]]
     starts = [0]
     sigs = []
+    bar_keys = []
     measure_nums = []
     if pickup_ticks > 0:
         measure_nums.append(0)
         sigs.append(sig)
+        bar_keys.append(keys[1])
         starts.append(pickup_ticks)
         if 1 in tempos:
             tempos[0] = tempos[1]
 
     cur_sig = sig
+    cur_key = keys[1]
     for m_num in range(1, max_measure + 1):
         cur_sig = meters.get(m_num, cur_sig)
+        cur_key = keys.get(m_num, cur_key)
         measure_nums.append(m_num)
         sigs.append(cur_sig)
+        bar_keys.append(cur_key)
         starts.append(starts[-1] + metric(cur_sig))
 
     def ensure_until(target_tick: int):
-        nonlocal cur_sig
+        nonlocal cur_sig, cur_key
         while starts[-1] < target_tick:
             next_m = (measure_nums[-1] + 1) if measure_nums else 1
             cur_sig = meters.get(next_m, cur_sig)
+            cur_key = keys.get(next_m, cur_key)
             measure_nums.append(next_m)
             sigs.append(cur_sig)
+            bar_keys.append(cur_key)
             starts.append(starts[-1] + metric(cur_sig))
 
     m_to_idx = {m_num: idx for idx, m_num in enumerate(measure_nums)}
@@ -338,7 +353,7 @@ def load(path: Path, args):
 
     end_tick = max([0] + [g['end'] for g in groups])
     ensure_until(end_tick)
-    return obj, opens, tuning, starts, sigs, measure_nums, tempos, sections, groups
+    return obj, opens, tuning, starts, sigs, bar_keys, measure_nums, tempos, sections, groups
 
 
 def _decompose_greedy(length: int, table: list[tuple[int, str, int, bool]]):
@@ -570,10 +585,8 @@ def emit_note_xml(bar, item: dict, staff: int, key_table: dict[int, tuple[str, i
             )
 
 
-def musicxml(obj, opens, tuning, starts, sigs, measure_nums, tempos, sections, groups, out: Path):
-    fifths = int(obj.get('key_fifths', 0))
-    key_table = build_key_speller(fifths, prefer_flats=(tuning in FLAT_TUNINGS))
-    tuning_table = build_key_speller(fifths, prefer_flats=(tuning in FLAT_TUNINGS))
+def musicxml(obj, opens, tuning, starts, sigs, bar_keys, measure_nums, tempos, sections, groups, out: Path):
+    tuning_table = build_key_speller(bar_keys[0], prefer_flats=(tuning in FLAT_TUNINGS))
 
     score = ET.Element('score-partwise', version='4.0')
     child(child(score, 'work'), 'work-title', obj.get('title', 'Bass transcription'))
@@ -589,19 +602,25 @@ def musicxml(obj, opens, tuning, starts, sigs, measure_nums, tempos, sections, g
 
     for idx, (a, b) in enumerate(zip(starts, starts[1:])):
         m_num = measure_nums[idx]
+        bar_key = bar_keys[idx]
+        key_table = build_key_speller(bar_key, prefer_flats=(tuning in FLAT_TUNINGS))
         bar_attrs = {'number': m_num}
         if m_num == 0:
             bar_attrs['implicit'] = 'yes'
         bar = child(part, 'measure', **bar_attrs)
 
-        if idx == 0 or sigs[idx] != sigs[idx - 1]:
+        need_sig = idx == 0 or sigs[idx] != sigs[idx - 1]
+        need_key = idx == 0 or bar_key != bar_keys[idx - 1]
+        if need_sig or need_key:
             atr = child(bar, 'attributes')
             if idx == 0:
                 child(atr, 'divisions', D)
-                child(child(atr, 'key'), 'fifths', fifths)
-            ts = child(atr, 'time')
-            child(ts, 'beats', sigs[idx][0])
-            child(ts, 'beat-type', sigs[idx][1])
+            if need_key:
+                child(child(atr, 'key'), 'fifths', bar_key)
+            if need_sig:
+                ts = child(atr, 'time')
+                child(ts, 'beats', sigs[idx][0])
+                child(ts, 'beat-type', sigs[idx][1])
             if idx == 0:
                 child(atr, 'staves', 2)
                 clef1 = child(atr, 'clef', number=1)
@@ -696,7 +715,7 @@ def pitch_bend_msg(semitones: float, bend_range: float = 2.0) -> bytes:
     return bytes([0xE0, val & 0x7F, (val >> 7) & 0x7F])
 
 
-def midi(starts, sigs, measure_nums, tempos, groups, out: Path):
+def midi(starts, sigs, bar_keys, measure_nums, tempos, groups, out: Path):
     # Program 33 (0-indexed) = GM Electric Bass (finger), set RPN pitch bend sensitivity = +/- 2 semitones
     timeline = [
         (0, 0, b'\xC0\x21'),
@@ -706,6 +725,9 @@ def midi(starts, sigs, measure_nums, tempos, groups, out: Path):
     for i, sig in enumerate(sigs):
         if i == 0 or sig != sigs[i - 1]:
             timeline.append((starts[i], 0, bytes([0xFF, 0x58, 4, sig[0], int(math.log2(sig[1])), 24, 8])))
+    for i, kf in enumerate(bar_keys):
+        if i == 0 or kf != bar_keys[i - 1]:
+            timeline.append((starts[i], 0, bytes([0xFF, 0x59, 2, kf & 0xFF, 0])))
     m_to_idx = {m: idx for idx, m in enumerate(measure_nums)}
     for m, bpm in tempos.items():
         if m in m_to_idx:
@@ -882,12 +904,12 @@ def main():
     p.add_argument('--render', action='store_true')
     args = p.parse_args()
     try:
-        obj, opens, tuning, starts, sigs, measure_nums, tempos, sections, groups = load(args.events, args)
+        obj, opens, tuning, starts, sigs, bar_keys, measure_nums, tempos, sections, groups = load(args.events, args)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         xml = args.out.with_suffix('.musicxml')
         mid = args.out.with_suffix('.mid')
-        musicxml(obj, opens, tuning, starts, sigs, measure_nums, tempos, sections, groups, xml)
-        midi(starts, sigs, measure_nums, tempos, groups, mid)
+        musicxml(obj, opens, tuning, starts, sigs, bar_keys, measure_nums, tempos, sections, groups, xml)
+        midi(starts, sigs, bar_keys, measure_nums, tempos, groups, mid)
         note_count = sum(len(g['notes']) for g in groups)
         print(xml)
         print(mid)

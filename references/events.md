@@ -27,8 +27,13 @@
 
 - **Measures & Pickup (`pickup_beats`):** Regular full measures are 1-based (`1..measure_count`). If the song starts with an anacrusis/pickup before the first downbeat, set `"pickup_beats"` (in quarter-note beats, e.g. `0.5`, `1`, `2`) and place pickup events in `"measure": 0` (beats `1 .. 1 + pickup_beats`); the compiler emits `<measure number="0" implicit="yes">`, keeping Measure 1 aligned with published band scores.
 - **Beats & Durations:** `beat` is a 1-based **quarter-note offset** (even in `6/8`, where a full bar has `3.0` quarter-note beats: `1`, `1.5`, `2`, `2.5`, `3`, `3.5`). `duration` is in quarter notes (`0.5` = eighth, `0.25` = 16th, `"1/3"` = eighth triplet, `"2/3"` = quarter triplet). Use exact string fractions for triplets. Rests are timeline gaps, not events. Notes crossing barlines automatically compile into tied notes without re-attack.
-- **Key Signature & Enharmonic Spelling (`key_fifths`):** Integer `-7 .. +7` (`0` = C major / A minor, `-1` = F major, `-3` = Eb major / C minor, `5` = B major / G# minor). The compiler automatically spells pitches with flats (`Bb, Eb, Ab...`) in flat keys/tunings and sharps (`F#, C#, G#...`) in sharp keys. You may override an individual chromatic note with `"spell": "flat"` or `"spell": "sharp"`.
-- **Optional Changes:** `"meter_changes": [{"measure": 17, "time_signature": [3, 4]}]`, `"tempo_changes": [{"measure": 33, "bpm": 140}]`, `"sections": [{"measure": 17, "label": "Chorus"}]`.
+- **Key Signature & Enharmonic Spelling (`key_fifths` & `key_changes`):** Integer `-7 .. +7` (`0` = C major / A minor, `-1` = F major, `-3` = Eb major / C minor, `5` = B major / G# minor). Mid-song modulations use `"key_changes": [{"measure": 37, "key_fifths": -2}]` — the compiler emits MusicXML `<key><fifths>`, MIDI key-signature meta events (`FF 59 02`), and dynamically switches `#`/`b` enharmonic spelling per measure. Override an individual chromatic note with `"spell": "flat"` or `"spell": "sharp"`.
+- **Multi-Tempo, Multi-Meter & Audio Anchors (`tempo_map.json` / `events.json`):**
+  - `"meter_changes": [{"measure": 17, "time_signature": [3, 4]}]`
+  - `"tempo_changes": [{"measure": 37, "bpm": 190, "at_seconds": 96.42}]` (optional `at_seconds` re-anchors that exact barline to audio time so drift, fermatas, or rit. never accumulate across sections!)
+  - `"anchors": [{"measure": 64, "at_seconds": 130.85}]` (pure timestamp re-anchor without changing nominal BPM)
+  - `"sections": [{"measure": 17, "label": "Chorus"}]`
+  - All scripts share `scripts/timeline.py` and emit `sync_points_44100` (`bar_index_0based`, `original_tempo`, `modified_tempo`, `frame_offset`) in `grid.json` and `work/ab/report.json` for direct Guitar Pro 8 `<SyncPoint>` alignment.
 
 ## Tunings & Sounding MIDI
 

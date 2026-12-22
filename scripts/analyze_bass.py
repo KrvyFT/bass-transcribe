@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Create a candidate time grid, rest-aware bass note/pitch hints, and octave/ghost diagnostics."""
+"""Create a multi-tempo / multi-meter / multi-key candidate time grid, rest-aware pitch hints,
+octave warnings, and sliding-window tempo-change candidates."""
 import argparse, json, math, os, sys
 from pathlib import Path
 
@@ -22,23 +23,66 @@ def _ensure_audio_venv() -> None:
 
 
 _ensure_audio_venv()
-
-
-def _map_to_bar_beat(t: float, anchor: float, bpm: float, quarters_per_bar: float, pickup_beats: float = 0.0):
-    quarter_sec = 60.0 / bpm
-    rel_quarters = (t - anchor) / quarter_sec
-    if rel_quarters < -1e-4:
-        if pickup_beats > 0 and rel_quarters >= -pickup_beats - 0.25:
-            beat_in_pickup = 1.0 + (rel_quarters + pickup_beats)
-            return 0, round(max(1.0, beat_in_pickup), 3)
-        return 0, round(rel_quarters, 3)
-    bar_idx = int(max(0.0, rel_quarters) // quarters_per_bar)
-    beat = 1.0 + (max(0.0, rel_quarters) - bar_idx * quarters_per_bar)
-    return bar_idx + 1, round(beat, 3)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timeline as tl  # noqa: E402
 
 
 def _quantize_16th(val: float) -> float:
     return round(round(val * 4.0) / 4.0, 4)
+
+
+def detect_tempo_segments(onset_env, sr: int, hop: int, dur: float, window_sec: float = 16.0, step_sec: float = 8.0):
+    """Estimate local BPM in overlapping windows and flag likely tempo changes."""
+    import librosa, numpy as np
+
+    fps = sr / hop
+    if dur < window_sec * 1.2:
+        return [], False
+    windows = []
+    t = 0.0
+    while t < dur - 4.0:
+        t_end = min(dur, t + window_sec)
+        if t_end - t < 6.0:
+            break
+        f0 = int(round(t * fps))
+        f1 = min(len(onset_env), int(round(t_end * fps)))
+        env_seg = onset_env[f0:f1]
+        if len(env_seg) < 16 or float(np.max(env_seg)) < 1e-6:
+            t += step_sec
+            continue
+        est = librosa.beat.tempo(onset_envelope=env_seg, sr=sr, hop_length=hop)
+        bpm_w = float(np.asarray(est).reshape(-1)[0])
+        windows.append({'start': round(t, 2), 'end': round(t_end, 2), 'bpm_est': round(bpm_w, 2)})
+        t += step_sec
+
+    if len(windows) < 2:
+        return windows, False
+
+    def rel_diff_ignoring_octave(a: float, b: float) -> float:
+        ratios = [b / max(1e-6, a), (2 * b) / max(1e-6, a), b / max(1e-6, 2 * a)]
+        return min(abs(r - 1.0) for r in ratios)
+
+    bpms = [w['bpm_est'] for w in windows]
+    has_change = False
+    for i in range(1, len(bpms)):
+        if rel_diff_ignoring_octave(bpms[i - 1], bpms[i]) >= 0.08:
+            has_change = True
+            break
+    # Merge adjacent windows within 6% (exact ratio, so 90->180/190 still splits into clear sections)
+    segments = []
+    cur = dict(windows[0], bpms=[windows[0]['bpm_est']])
+    for w in windows[1:]:
+        if abs(w['bpm_est'] - (sum(cur['bpms']) / len(cur['bpms']))) / max(1.0, w['bpm_est']) <= 0.06:
+            cur['end'] = w['end']
+            cur['bpms'].append(w['bpm_est'])
+        else:
+            segments.append({'start': cur['start'], 'end': cur['end'], 'bpm_est': round(sum(cur['bpms']) / len(cur['bpms']), 1)})
+            cur = dict(w, bpms=[w['bpm_est']])
+    segments.append({'start': cur['start'], 'end': cur['end'], 'bpm_est': round(sum(cur['bpms']) / len(cur['bpms']), 1)})
+    # Also mark has_change if raw BPM jumps across segments even by ~2x
+    if len(segments) >= 2:
+        has_change = True
+    return segments, has_change
 
 
 def main() -> None:
@@ -46,16 +90,20 @@ def main() -> None:
     p.add_argument('bass', type=Path)
     p.add_argument('--mix', type=Path, help='Optional aligned full mix / no-bass / drums for timing only')
     p.add_argument('--out', type=Path, default=Path('work/grid.json'))
-    p.add_argument('--bpm', type=float, help='Manually verified BPM')
-    p.add_argument('--meter', help='Verified time signature, e.g. 4/4')
+    p.add_argument('--bpm', type=float, help='Manually verified base BPM (measure 1)')
+    p.add_argument('--meter', help='Verified base time signature, e.g. 4/4')
+    p.add_argument('--key-fifths', type=int, help='Verified base key signature (-7..+7, e.g. 5 for B major, -3 for Eb major)')
     p.add_argument('--downbeat', type=float, help='Verified first full-bar downbeat in seconds; pickups remain before it')
-    p.add_argument('--pickup-beats', type=float, default=0.0, help='Optional pickup length in quarter-note beats before --downbeat')
+    p.add_argument('--pickup-beats', type=float, help='Optional pickup length in quarter-note beats before --downbeat')
+    p.add_argument('--tempo-map', type=Path, help='Optional JSON with tempo_changes, meter_changes, key_changes, anchors, pickup_beats')
     a = p.parse_args()
 
     try:
         import librosa, numpy as np
     except ImportError:
         p.error('Install numpy, librosa, soundfile in a Python venv or set BASS_TRANSCRIBE_PYTHON.')
+
+    tmap = tl.load_tempo_map_overrides(a.tempo_map)
 
     sr_hi = 22050
     hop_hi = 256
@@ -75,41 +123,79 @@ def main() -> None:
     bpm_auto = float(np.asarray(bpm_auto).reshape(-1)[0])
     beat_times = librosa.frames_to_time(beat_frames, sr=sr_hi, hop_length=hop_hi)
 
-    bpm = a.bpm or bpm_auto
+    tempo_segments, multi_tempo_detected = detect_tempo_segments(onset_env_timing, sr_hi, hop_hi, dur)
+
+    bpm = a.bpm if a.bpm is not None else (float(tmap['bpm']) if tmap.get('bpm') else bpm_auto)
     if not 20 <= bpm <= 400:
         p.error('No reliable tempo candidate; provide --bpm after listening to audio.')
 
-    try:
-        meter = [int(x) for x in (a.meter or '4/4').split('/')]
-    except ValueError:
-        p.error('Expected meter like 4/4.')
-    if len(meter) != 2 or meter[0] <= 0 or meter[1] not in (2, 4, 8, 16):
-        p.error('Invalid time signature.')
+    if a.meter:
+        try:
+            meter = [int(x) for x in a.meter.split('/')]
+        except ValueError:
+            p.error('Expected meter like 4/4.')
+    elif tmap.get('time_signature'):
+        meter = [int(x) for x in tmap['time_signature']]
+    else:
+        meter = [4, 4]
+    tl.validate_meter(meter)
 
-    anchor = a.downbeat if a.downbeat is not None else (float(beat_times[0]) if len(beat_times) else 0.0)
+    key_fifths = a.key_fifths if a.key_fifths is not None else int(tmap.get('key_fifths', 0))
+    tl.validate_key_fifths(key_fifths)
+
+    pickup_beats = a.pickup_beats if a.pickup_beats is not None else float(tmap.get('pickup_beats', 0.0) or 0.0)
+
+    if a.downbeat is not None:
+        anchor = float(a.downbeat)
+    elif tmap.get('first_downbeat') is not None:
+        anchor = float(tmap['first_downbeat'])
+    else:
+        anchor = float(beat_times[0]) if len(beat_times) else 0.0
     if not 0 <= anchor < dur:
         p.error('First downbeat must be in audio range.')
 
-    quarters_per_bar = meter[0] * 4.0 / meter[1]
-    quarter_sec = 60.0 / bpm
-    spacing = quarter_sec * quarters_per_bar
-    downbeats = [round(anchor + i * spacing, 6) for i in range(int((dur - anchor) / spacing) + 1)]
+    tempo_changes = list(tmap.get('tempo_changes', []))
+    meter_changes = list(tmap.get('meter_changes', []))
+    key_changes = list(tmap.get('key_changes', []))
+    anchors = list(tmap.get('anchors', []))
 
-    # Estimate tempo drift between constant grid and detected beat_times
+    timeline_obj = {
+        'bpm': bpm,
+        'time_signature': meter,
+        'key_fifths': key_fifths,
+        'first_downbeat': anchor,
+        'pickup_beats': pickup_beats,
+        'tempo_changes': tempo_changes,
+        'meter_changes': meter_changes,
+        'key_changes': key_changes,
+        'anchors': anchors,
+    }
+    bars = tl.build_timeline(timeline_obj, default_anchor_sec=anchor, total_duration=dur)
+    downbeats = [round(b['start_sec'], 6) for b in bars if b['measure'] >= 1]
+    sync_points = tl.compute_sync_points(bars, sample_rate=44100)
+
+    # Estimate tempo drift between bar timeline and detected beat_times (when single-tempo)
     drift_ms = 0.0
     if len(beat_times) >= 8:
-        nearest_grid = anchor + np.round((beat_times - anchor) / quarter_sec) * quarter_sec
-        diffs = np.abs(beat_times - nearest_grid) * 1000.0
-        drift_ms = round(float(np.percentile(diffs, 85)), 1)
+        beat_grid = []
+        for b in bars:
+            if b['measure'] < 1:
+                continue
+            n_q = max(1, int(round(b['quarters'])))
+            step = (b['end_sec'] - b['start_sec']) / n_q
+            for qi in range(n_q):
+                beat_grid.append(b['start_sec'] + qi * step)
+        bg = np.asarray(beat_grid)
+        diffs = [float(np.min(np.abs(bg - bt))) * 1000.0 for bt in beat_times if bt >= anchor - 0.1]
+        if diffs:
+            drift_ms = round(float(np.percentile(diffs, 85)), 1)
 
     # Backtracked onset detection at 22.05kHz for sharper transient localization
     bass_env = librosa.onset.onset_strength(y=y_hi, sr=sr_hi, hop_length=hop_hi)
-    onset_frames = librosa.onset.onset_detect(
-        onset_envelope=bass_env, sr=sr_hi, hop_length=hop_hi, backtrack=True
-    )
+    onset_frames = librosa.onset.onset_detect(onset_envelope=bass_env, sr=sr_hi, hop_length=hop_hi, backtrack=True)
     onsets = librosa.frames_to_time(onset_frames, sr=sr_hi, hop_length=hop_hi)
 
-    # Pitch & harmonic octave analysis at 11.025kHz (optimal window for 30-420Hz fundamentals)
+    # Pitch & harmonic octave analysis at 11.025kHz
     sr = 11025
     hop = 128
     frame = 2048
@@ -124,9 +210,9 @@ def main() -> None:
         f0, _, prob = librosa.pyin(
             y[lo:hi], fmin=29.0, fmax=440.0, sr=sr, frame_length=frame, hop_length=hop, fill_na=np.nan
         )
-        t = lo / sr + librosa.frames_to_time(np.arange(len(f0)), sr=sr, hop_length=hop)
-        keep = (t >= start / sr) & (t < stop / sr)
-        times_l.extend(t[keep])
+        t_arr = lo / sr + librosa.frames_to_time(np.arange(len(f0)), sr=sr, hop_length=hop)
+        keep = (t_arr >= start / sr) & (t_arr < stop / sr)
+        times_l.extend(t_arr[keep])
         hzs_l.extend(f0[keep])
         probs_l.extend(prob[keep])
 
@@ -134,7 +220,6 @@ def main() -> None:
     hzs = np.asarray(hzs_l)
     probs = np.asarray(probs_l)
 
-    # Frame-aligned RMS dB and STFT magnitude for silence/rest gating and sub-octave harmonic checks
     rms = librosa.feature.rms(y=y, frame_length=512, hop_length=hop, center=True)[0]
     n_frames = min(len(times), len(rms))
     times, hzs, probs, rms = times[:n_frames], hzs[:n_frames], probs[:n_frames], rms[:n_frames]
@@ -160,7 +245,6 @@ def main() -> None:
         e_sub = float(np.median(np.max(spec_mag[lo0:hi0, seg_mask], axis=0)))
         return round(e_sub / (e_f0 + 1e-9), 3)
 
-    # Split onset spans further when legato pitch jumps or when energy drops into silence (rest/staccato)
     markers = sorted(set([0.0, *map(float, onsets), dur]))
     rough = []
     ghost_hints = []
@@ -173,7 +257,6 @@ def main() -> None:
         if not active.any():
             continue
 
-        # Locate first active frame and split on sustained silence gaps (>= 3 frames ~35ms)
         sub_spans = []
         cur_s = None
         silent_run = 0
@@ -192,7 +275,6 @@ def main() -> None:
         if cur_s is not None:
             sub_spans.append((cur_s, cur_last))
 
-        # Split each active span on stable legato pitch transitions (>= 4 frames at new semitone)
         refined_spans = []
         for s_i, e_i in sub_spans:
             cur_a = s_i
@@ -225,7 +307,6 @@ def main() -> None:
 
         for s_i, e_i in refined_spans:
             seg_peak = float(np.max(rms_db[s_i : e_i + 1]))
-            # Trim tail decay below max(silence_db, seg_peak - 24dB) for accurate staccato/rest endings
             tail_gate = max(silence_db, seg_peak - 24.0)
             while e_i > s_i and rms_db[e_i] < tail_gate:
                 e_i -= 1
@@ -234,8 +315,6 @@ def main() -> None:
             if seg_end - seg_start < 0.025:
                 continue
 
-            seg_slice = slice(s_i, e_i + 1)
-            # Skip initial 25ms attack transient when taking pitch median
             steady_mask = (
                 (times >= seg_start + min(0.025, (seg_end - seg_start) * 0.25))
                 & (times <= seg_end)
@@ -243,11 +322,10 @@ def main() -> None:
                 & (probs >= 0.15)
             )
             if not steady_mask.any():
-                # Check if it's a sharp unpitched percussive transient (candidate ghost/dead note)
                 f_mask = (flat_times >= seg_start) & (flat_times <= seg_end)
                 med_flat = float(np.median(flatness[f_mask])) if f_mask.any() else 0.0
                 if seg_peak >= p98_db - 22.0 and (seg_end - seg_start) <= 0.22 and med_flat >= 0.015:
-                    bar_h, beat_h = _map_to_bar_beat(seg_start, anchor, bpm, quarters_per_bar, a.pickup_beats)
+                    bar_h, beat_h, _ = tl.map_time_to_bar_beat(seg_start, bars)
                     ghost_hints.append(
                         {
                             'start': round(seg_start, 5),
@@ -264,8 +342,8 @@ def main() -> None:
             m = float(librosa.hz_to_midi(h))
             midi_round = round(m)
             sub_ratio = sub_octave_ratio(steady_mask, h)
-            bar_h, beat_h = _map_to_bar_beat(seg_start, anchor, bpm, quarters_per_bar, a.pickup_beats)
-            dur_beats = (seg_end - seg_start) / quarter_sec
+            bar_h, beat_h, eff_bpm = tl.map_time_to_bar_beat(seg_start, bars)
+            dur_beats = (seg_end - seg_start) / (60.0 / eff_bpm)
             item = {
                 'start': round(seg_start, 5),
                 'end': round(seg_end, 5),
@@ -289,31 +367,56 @@ def main() -> None:
         'mix_source': str(a.mix.resolve()) if a.mix else None,
         'duration_seconds': round(dur, 6),
         'bpm': round(bpm, 4),
-        'bpm_source': 'manual' if a.bpm else 'automatic_candidate',
+        'bpm_source': 'manual' if (a.bpm is not None or tmap.get('bpm')) else 'automatic_candidate',
         'alternative_bpm_candidates': [round(bpm / 2, 3), round(bpm * 2, 3)],
         'time_signature': meter,
-        'meter_source': 'manual' if a.meter else '4/4 hypothesis; verify by listening',
+        'meter_source': 'manual' if (a.meter or tmap.get('time_signature')) else '4/4 hypothesis; verify by listening',
+        'key_fifths': key_fifths,
         'first_downbeat': round(anchor, 6),
-        'pickup_beats': a.pickup_beats,
-        'downbeat_source': 'manual' if a.downbeat is not None else 'first detected beat hypothesis; verify phase by listening',
+        'pickup_beats': pickup_beats,
+        'downbeat_source': 'manual' if (a.downbeat is not None or tmap.get('first_downbeat') is not None) else 'first detected beat hypothesis; verify phase by listening',
+        'tempo_changes': tempo_changes,
+        'meter_changes': meter_changes,
+        'key_changes': key_changes,
+        'anchors': anchors,
+        'tempo_segments_candidate': tempo_segments,
+        'multi_tempo_warning': multi_tempo_detected and not tempo_changes,
         'tempo_drift_p85_ms': drift_ms,
         'silence_gate_db': round(silence_db, 2),
         'downbeats': downbeats,
+        'sync_points_44100': sync_points,
+        'bars': [
+            {
+                'measure': b['measure'],
+                'start_sec': round(b['start_sec'], 5),
+                'end_sec': round(b['end_sec'], 5),
+                'sig': b['sig'],
+                'bpm': b['bpm'],
+                'effective_bpm': b['effective_bpm'],
+                'key_fifths': b['key_fifths'],
+                'anchored': b['anchored'],
+            }
+            for b in bars
+        ],
         'detected_beat_times': [round(float(x), 6) for x in beat_times],
         'bass_onset_times': [round(float(x), 6) for x in onsets],
         'pitch_hints': rough,
         'percussive_ghost_hints': ghost_hints,
         'notes': (
-            'Candidate grid and rest-gated hints only. Always slice audition chunks (slice_audition.py) '
-            'and verify downbeat phase, meter, octaves, articulations, and rests by ear + CQT.'
+            'Supports multi-tempo, multi-meter, multi-key, and anchored barlines via --tempo-map. '
+            'Always verify tempo_segments_candidate by ear with slice_audition.py before transcribing.'
         ),
     }
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(grid, ensure_ascii=False, indent=2) + '\n')
-    drift_note = f', drift ~{drift_ms:.0f}ms (check live tempo!)' if drift_ms > 45 else ''
+    seg_note = (
+        f' | MULTI-TEMPO detected ({len(tempo_segments)} segments): verify with --tempo-map!'
+        if (multi_tempo_detected and not tempo_changes)
+        else (f' | {len(tempo_changes)} tempo_changes, {len(meter_changes)} meter_changes, {len(key_changes)} key_changes' if (tempo_changes or meter_changes or key_changes) else '')
+    )
     print(
-        f'{a.out}: ~{bpm:.2f} BPM, {len(downbeats)} candidate bars, '
-        f'{len(rough)} rest-gated pitch hints, {len(ghost_hints)} ghost hints{drift_note}'
+        f'{a.out}: base {bpm:.2f} BPM, {len(downbeats)} bars, '
+        f'{len(rough)} rest-gated pitch hints, {len(ghost_hints)} ghost hints{seg_note}'
     )
 
 

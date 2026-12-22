@@ -24,12 +24,16 @@ python3 "$SKILL_DIR/scripts/analyze_bass.py" work/bass.wav --out work/grid.json
 python3 "$SKILL_DIR/scripts/slice_audition.py" --grid work/grid.json --bars 1-16
 ```
 
-- `analyze_bass.py` estimates BPM, backtracked onsets, rest-gated note hints, sub-harmonic octave warnings, and unpitched percussive ghost-note candidates.
-- **Verify the grid by ear before transcribing notes:** listen to `work/chunks/bars_001_008_click.wav` (`Left = bass, Right = bar/beat click`). Confirm true BPM (check half/double tempo), time signature, pickup beats (`--pickup-beats`), and exact Measure 1 downbeat phase (`--downbeat`). Re-run `analyze_bass.py --bpm ... --meter ... --downbeat ... [--pickup-beats ...]` and regenerate all audition chunks:
+- `analyze_bass.py` estimates BPM, sliding-window multi-tempo candidate segments (`tempo_segments_candidate` / `multi_tempo_warning`), backtracked onsets, rest-gated note hints, sub-harmonic octave warnings, and unpitched percussive ghost-note candidates.
+- **Verify the grid by ear before transcribing notes:** listen to `work/chunks/bars_001_008_click.wav` (`Left = bass, Right = bar/beat click`). Confirm true BPM (check half/double tempo and **every** tempo change across sections), time signature changes (`meter_changes`), key signature changes (`key_changes`), pickup beats (`--pickup-beats`), and exact Measure 1 downbeat phase (`--downbeat`).
+- **For multi-tempo, multi-meter, or multi-key songs**, write `work/tempo_map.json` (with `bpm`, `time_signature`, `key_fifths`, `first_downbeat`, `tempo_changes` including optional `at_seconds` anchors to eliminate drift, `meter_changes`, `key_changes`, and `anchors`), then rebuild the unified timeline and all audition chunks:
 
 ```bash
+python3 "$SKILL_DIR/scripts/analyze_bass.py" work/bass.wav --tempo-map work/tempo_map.json --out work/grid.json
 python3 "$SKILL_DIR/scripts/slice_audition.py" --grid work/grid.json --chunk-bars 8
 ```
+
+`slice_audition.py` and `render_ab.py` both consume the shared `scripts/timeline.py` model so click tracks, `cqt.png` amber change-badges, A/B stereo checks, and `sync_points_44100` (for Guitar Pro 8 `<SyncPoint>` alignment) stay sample-accurate across every tempo/meter/key change.
 
 ## 3. Transcribe every 8-bar chunk with Ear + `+12st` Octave Track + CQT Image
 
