@@ -184,29 +184,68 @@ def synth_bass_track(bars_info: list[dict], scheduled: list[dict], total_sec: fl
     return audio
 
 
-def analyze_discrepancies(y_orig, sr: int, bars_info: list[dict], scheduled: list[dict], silence_db: float):
+def analyze_discrepancies(
+    y_orig,
+    sr: int,
+    bars_info: list[dict],
+    scheduled: list[dict],
+    silence_db: float,
+    cache_path: Path | None = None,
+    bar_filter: tuple[int, int] | None = None,
+):
     import librosa, numpy as np
 
     hop = 256
-    rms = librosa.feature.rms(y=y_orig, frame_length=1024, hop_length=hop, center=True)[0]
-    rms_db = librosa.amplitude_to_db(np.maximum(rms, 1e-10), ref=float(np.max(rms)) if np.max(rms) > 0 else 1.0)
-    frame_t = librosa.frames_to_time(np.arange(len(rms_db)), sr=sr, hop_length=hop)
-
     sr_p = 11025
-    y_p = librosa.resample(y_orig, orig_sr=sr, target_sr=sr_p)
-    f0_l, prob_l, t_l = [], [], []
-    chunk = sr_p * 20
-    pad = 4096
-    for st in range(0, len(y_p), chunk):
-        sp = min(st + chunk, len(y_p))
-        lo, hi = max(0, st - pad), min(len(y_p), sp + pad)
-        f0, _, pr = librosa.pyin(y_p[lo:hi], fmin=29.0, fmax=440.0, sr=sr_p, frame_length=2048, hop_length=128, fill_na=np.nan)
-        tp = lo / sr_p + librosa.frames_to_time(np.arange(len(f0)), sr=sr_p, hop_length=128)
-        keep = (tp >= st / sr_p) & (tp < sp / sr_p)
-        f0_l.extend(f0[keep])
-        prob_l.extend(pr[keep])
-        t_l.extend(tp[keep])
-    f0_arr, prob_arr, tp_arr = np.asarray(f0_l), np.asarray(prob_l), np.asarray(t_l)
+    cached = None
+    if cache_path and cache_path.is_file():
+        try:
+            z = np.load(str(cache_path))
+            if int(z['sr']) == sr and int(z['orig_len']) == len(y_orig):
+                cached = z
+        except Exception:
+            cached = None
+
+    if cached is not None:
+        rms_db = cached['rms_db']
+        frame_t = cached['frame_t']
+        f0_arr = cached['f0_arr']
+        prob_arr = cached['prob_arr']
+        tp_arr = cached['tp_arr']
+    else:
+        rms = librosa.feature.rms(y=y_orig, frame_length=1024, hop_length=hop, center=True)[0]
+        rms_db = librosa.amplitude_to_db(np.maximum(rms, 1e-10), ref=float(np.max(rms)) if np.max(rms) > 0 else 1.0)
+        frame_t = librosa.frames_to_time(np.arange(len(rms_db)), sr=sr, hop_length=hop)
+
+        y_p = librosa.resample(y_orig, orig_sr=sr, target_sr=sr_p)
+        f0_l, prob_l, t_l = [], [], []
+        chunk = sr_p * 20
+        pad = 4096
+        for st in range(0, len(y_p), chunk):
+            sp = min(st + chunk, len(y_p))
+            lo, hi = max(0, st - pad), min(len(y_p), sp + pad)
+            f0, _, pr = librosa.pyin(y_p[lo:hi], fmin=29.0, fmax=440.0, sr=sr_p, frame_length=2048, hop_length=128, fill_na=np.nan)
+            tp = lo / sr_p + librosa.frames_to_time(np.arange(len(f0)), sr=sr_p, hop_length=128)
+            keep = (tp >= st / sr_p) & (tp < sp / sr_p)
+            f0_l.extend(f0[keep])
+            prob_l.extend(pr[keep])
+            t_l.extend(tp[keep])
+        f0_arr, prob_arr, tp_arr = np.asarray(f0_l), np.asarray(prob_l), np.asarray(t_l)
+        if cache_path is not None:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    str(cache_path),
+                    sr=np.array(sr),
+                    orig_len=np.array(len(y_orig)),
+                    rms_db=rms_db,
+                    frame_t=frame_t,
+                    f0_arr=f0_arr,
+                    prob_arr=prob_arr,
+                    tp_arr=tp_arr,
+                )
+            except Exception:
+                pass
 
     score_active = np.zeros(len(frame_t), dtype=bool)
     for ev in scheduled:
@@ -218,6 +257,8 @@ def analyze_discrepancies(y_orig, sr: int, bars_info: list[dict], scheduled: lis
 
     bar_reports = []
     for b in bars_info:
+        if bar_filter is not None and not (bar_filter[0] <= b['measure'] <= bar_filter[1]):
+            continue
         b0, b1 = b['start_sec'], b['end_sec']
         if b1 <= 0.0 or b0 >= len(y_orig) / sr:
             continue
@@ -284,8 +325,11 @@ def main() -> None:
     p.add_argument('--grid', type=Path, default=Path('work/grid.json'), help='work/grid.json for downbeat/anchor alignment')
     p.add_argument('--downbeat', type=float, help='Override measure 1 first downbeat in seconds')
     p.add_argument('--out-dir', type=Path, default=Path('work/ab'), help='Output directory for stereo A/B chunks & report')
-    p.add_argument('--chunk-bars', type=int, default=8, help='Bars per stereo A/B verification chunk')
-    p.add_argument('--bars', help='Optional bar range to render, e.g. 1-16')
+    p.add_argument('--chunk-bars', type=int, default=16, help='Bars per stereo A/B verification chunk (default: 16 to cut round-trips)')
+    p.add_argument('--bars', help='Optional bar range to render & check incrementally, e.g. 1-16')
+    p.add_argument('--sr', type=int, default=16000, help='Output sample rate in Hz (default: 16000; preserves 8kHz bandwidth without bloating size)')
+    p.add_argument('--no-cache', action='store_true', help='Ignore cached original-bass RMS/pYIN analysis')
+    p.add_argument('--no-full', action='store_true', help='Skip writing full_ab_stereo.wav to save disk space and time')
     a = p.parse_args()
 
     obj = json.loads(a.events.read_text())
@@ -310,7 +354,7 @@ def main() -> None:
     sync_points = tl.compute_sync_points(bars_info, sample_rate=44100)
     score_end = max([b['end_sec'] for b in bars_info] + [0.5])
 
-    sr = 22050
+    sr = max(12000, int(a.sr))
     a.out_dir.mkdir(parents=True, exist_ok=True)
 
     if bass_path and bass_path.is_file():
@@ -320,20 +364,31 @@ def main() -> None:
         if peak > 1e-8:
             y_orig = (y_orig / peak * 0.78).astype(np.float32)
         total_sec = max(len(y_orig) / sr, score_end)
-        y_synth = synth_bass_track(bars_info, scheduled, total_sec, sr=sr, with_click=True)
-        y_orig_pad = np.pad(y_orig, (0, len(y_synth) - len(y_orig))) if len(y_orig) < len(y_synth) else y_orig[: len(y_synth)]
-
-        full_ab = a.out_dir / 'full_ab_stereo.wav'
-        write_wav_pcm16(full_ab, np.stack([y_orig_pad, y_synth], axis=1), sr)
 
         m_list = [b['measure'] for b in bars_info]
         lo_m, hi_m = min(m_list), max(m_list)
+        bar_filter = None
         if a.bars:
             if '-' in a.bars:
                 s_lo, s_hi = a.bars.split('-', 1)
                 lo_m, hi_m = max(lo_m, int(s_lo)), min(hi_m, int(s_hi))
             else:
                 lo_m = hi_m = int(a.bars)
+            bar_filter = (lo_m, hi_m)
+
+        # Incremental mode: when --bars is specified, only synthesize events intersecting [lo_m, hi_m]
+        sched_render = (
+            [e for e in scheduled if lo_m - 1 <= e['measure'] <= hi_m + 1]
+            if bar_filter is not None
+            else scheduled
+        )
+        y_synth = synth_bass_track(bars_info, sched_render, total_sec, sr=sr, with_click=True)
+        y_orig_pad = np.pad(y_orig, (0, len(y_synth) - len(y_orig))) if len(y_orig) < len(y_synth) else y_orig[: len(y_synth)]
+
+        full_ab = None
+        if not a.no_full and bar_filter is None:
+            full_ab = a.out_dir / 'full_ab_stereo.wav'
+            write_wav_pcm16(full_ab, np.stack([y_orig_pad, y_synth], axis=1), sr)
 
         b_map = {b['measure']: b for b in bars_info}
         chunk_files = []
@@ -352,20 +407,28 @@ def main() -> None:
                     )
             cur = end_b + 1
 
-        flagged = analyze_discrepancies(y_orig, sr, bars_info, scheduled, silence_db)
+        cache_file = None if a.no_cache else (a.out_dir / '.orig_analysis_cache.npz')
+        flagged = analyze_discrepancies(
+            y_orig, sr, bars_info, sched_render, silence_db,
+            cache_path=cache_file, bar_filter=bar_filter,
+        )
         report = {
             'bass_source': str(bass_path.resolve()),
+            'sample_rate': sr,
             'first_downbeat': anchor,
-            'full_ab_stereo_wav': str(full_ab),
+            'bar_range': f'{lo_m}-{hi_m}',
+            'full_ab_stereo_wav': str(full_ab) if full_ab else None,
             'channel_layout': 'Left = original isolated bass, Right = synthesized score + subtle beat click',
             'sync_points_44100': sync_points,
             'ab_chunks': chunk_files,
             'flagged_measure_count': len(flagged),
             'flagged_measures': flagged,
         }
-        rep_path = a.out_dir / 'report.json'
+        rep_name = f'report_{lo_m:03d}_{hi_m:03d}.json' if bar_filter is not None else 'report.json'
+        rep_path = a.out_dir / rep_name
         rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
-        print(f'{full_ab} ({len(chunk_files)} stereo A/B chunks, {len(sync_points)} sync points in {a.out_dir})')
+        label = str(full_ab) if full_ab else str(rep_path)
+        print(f'{label} ({len(chunk_files)} stereo A/B chunks @ {sr}Hz, {len(sync_points)} sync points in {a.out_dir})')
         if flagged:
             print(f'Acoustic A/B check flagged {len(flagged)} measure(s) to re-listen:')
             for item in flagged[:10]:

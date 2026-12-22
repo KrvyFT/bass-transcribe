@@ -35,15 +35,16 @@ python3 "$SKILL_DIR/scripts/slice_audition.py" --grid work/grid.json --chunk-bar
 
 `slice_audition.py` and `render_ab.py` both consume the shared `scripts/timeline.py` model so click tracks, `cqt.png` amber change-badges, A/B stereo checks, and `sync_points_44100` (for Guitar Pro 8 `<SyncPoint>` alignment) stay sample-accurate across every tempo/meter/key change.
 
-## 3. Transcribe every 8-bar chunk with Ear + `+12st` Octave Track + CQT Image
+## 3. DSP-first transcription with targeted Ear + `+12st` + CQT checks (Low-Token)
 
-Read [events.md](references/events.md) for JSON schema, tuning presets (`EADG`, `DADG`/Drop D, `EB`, `BEADG`, custom `open_midi`), pickup bars, double-stops, and technique codes. For each chunk in `work/chunks/manifest.json`, cross-check all three modalities:
+Read [events.md](references/events.md) for JSON schema, tuning presets (`EADG`, `DADG`/Drop D, `EB`, `BEADG`, custom `open_midi`), pickup bars, double-stops, and technique codes. Audio tokens scale with **duration in seconds**, not sample rate—**do not** blindly feed the entire song through `audio()` three times and never crush sample rate below `16kHz` (e.g., avoid `8kHz`).
 
-1. **Listen to `bars_XXX_YYY_click.wav`** (`L=bass, R=click`): hear real groove feel, syncopation across barlines, note releases/rests, staccato vs ring-out, ghost notes, slap/pop, hammer/pull, and slide-in/slide-out.
-2. **Listen to `bars_XXX_YYY_oct12.wav`** (`L=+12 semitone shifted bass, R=click`) whenever low `B0–A1` (`31–55Hz`) notes sound dark or pitch/semitone inflection is ambiguous.
-3. **Inspect `bars_XXX_YYY_cqt.png`** at full resolution: verify exact 16th-note attack alignment against vertical grid lines, check RMS envelope drops below the red silence gate (true rests—never sustain notes across silence), and confirm fundamentals (`B0=23`, `E1=28`) below 2nd harmonics when pYIN dots jump an octave high.
+1. **Draft from zero-token local DSP first:** use `grid.json` (`pitch_hints`, `percussive_ghost_hints`, bar/beat offsets) to build the initial `events.json` structure and identify repeated sections (Verse 1/2, Chorus 1/2/3).
+2. **Targeted listening (`bars_XXX_YYY_click.wav`, 16kHz+ stereo):** listen to **one representative clip per unique section**, tempo/meter transition seams, and sections with complex syncopation/fills/ghost notes—do not re-listen to identical repeated grooves.
+3. **On-demand `+12st` check (`bars_XXX_YYY_oct12.wav`):** listen **only** to short snippets (3–6s) on measures flagged with `octave_warning` or ambiguous low `B0–A1` pitch—never the whole track.
+4. **On-demand CQT image inspection (`bars_XXX_YYY_cqt.png`):** inspect **only** ambiguous rhythms, dense fills, or octave-jump spots rather than opening every chunk PNG.
 
-Work systematically through **every** requested section (for long songs, lock global grid/key/tuning and main-riff fingerings first; parallel sub-agents may transcribe non-overlapping chunks and merge before running global fingering optimization). Log genuinely ambiguous measures in `work/review.md`.
+Work systematically through **every** requested section (preserve subtle fills/variations in repeated sections) and log genuinely ambiguous measures in `work/review.md`.
 
 ## 4. Apply ergonomic electric bass fingering rules (4-Fret Hand Box)
 
@@ -87,13 +88,15 @@ Do **not** blindly force notes into frets `1–7` or sprinkle isolated open stri
    python3 "$SKILL_DIR/scripts/optimize_fingering.py" work/events.json --in-place
    ```
 
-## 5. Compile and run mandatory Stereo A/B auditory verification
+## 5. Compile and run targeted incremental Stereo A/B verification
 
 ```bash
 python3 "$SKILL_DIR/scripts/build_bass_score.py" work/events.json --out output/bass_score --render
 python3 "$SKILL_DIR/scripts/render_ab.py" work/events.json --grid work/grid.json --out-dir work/ab
+# On follow-up edits, re-check ONLY the changed bars (uses cached original RMS/pYIN):
+python3 "$SKILL_DIR/scripts/render_ab.py" work/events.json --grid work/grid.json --out-dir work/ab --bars 33-48
 ```
 
-- `build_bass_score.py` validates string/fret/MIDI physics, key-signature enharmonic spelling (`b` vs `#` from `key_fifths`), beat-visible rest/note splitting, `<tuplet>` brackets, double-stop `<chord/>` tags, and ergonomic fingering lint; writes synchronized bass-clef + TAB `.musicxml` and sounding `.mid` (plus `.mscz`/`.pdf` if MuseScore succeeds—verify files exist on disk before claiming PDF/MSCZ output).
-- `render_ab.py` requires **no external SoundFont**; it synthesizes `work/events.json` directly into **co-axial stereo A/B chunks** (`Left = original isolated bass, Right = synthesized score + subtle beat click`) and writes `work/ab/report.json`.
-- **Mandatory closed-loop listening check:** inspect `work/ab/report.json` and **listen** to `work/ab/bars_XXX_YYY_ab.wav` across every distinct section and every flagged measure. Any wrong semitone, octave jump, missed attack during a rest, or note sustaining through silence causes an immediate left/right stereo clash—edit `work/events.json`, re-run `optimize_fingering.py`, `build_bass_score.py`, and `render_ab.py` until clean.
+- `build_bass_score.py` validates string/fret/MIDI physics, key-signature enharmonic spelling (`b` vs `#` from `key_fifths` / `key_changes`), beat-visible rest/note splitting, `<tuplet>` brackets, double-stop `<chord/>` tags, and ergonomic fingering lint; writes synchronized bass-clef + TAB `.musicxml` and sounding `.mid` (plus `.mscz`/`.pdf` if MuseScore succeeds—verify files exist on disk before claiming PDF/MSCZ output).
+- `render_ab.py` requires **no external SoundFont**; it caches original bass RMS/pYIN in `work/ab/.orig_analysis_cache.npz`, defaults to **16-bar stereo chunks @ 16kHz** (`Left = original isolated bass, Right = synthesized score + subtle beat click`), and writes `work/ab/report.json` (plus `sync_points_44100`).
+- **Targeted A/B listening (saves ~80% audio tokens):** do **not** listen to every chunk sequentially. Listen only to: (1) highest-severity `flagged_measures` in `report.json`, (2) one short clip per unique section + tempo/meter seams. Keep audio at `16kHz` stereo directly (do not downsample to `8kHz`). After editing `work/events.json`, re-run `render_ab.py --bars <edited_range>` and re-listen only to the edited bars before running the final `optimize_fingering.py` + `build_bass_score.py`.
