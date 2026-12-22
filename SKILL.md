@@ -1,0 +1,95 @@
+---
+name: bass-transcribe
+description: Use when extracting or transcribing an electric bass guitar part from audio into accurate standard notation, ergonomic 4/5/6-string TAB, MusicXML, MIDI, PDF, or MuseScore scores, including requests to 扒贝斯谱 or check existing bass stems.
+---
+
+# Band Bass Transcription (Multimodal Audio-Visual Closed Loop)
+
+Produce a faithful, ergonomically playable bass score—never a raw machine pitch dump. Keep input audio untouched and store intermediate files in `work/` alongside `output/`. Resolve all `scripts/` and `references/` paths relative to **this skill directory** (`SKILL_DIR=~/.codex/skills/bass-transcribe`); audio scripts auto-switch to `~/Projects/UVR6/.venv/bin/python` when available.
+
+## 1. Reuse existing stems first
+
+```bash
+python3 "$SKILL_DIR/scripts/find_stems.py" "/path/to/song.mp3"
+```
+
+- **If a matching bass stem exists, use it directly—never re-run separation just because the full mix is also present.** Lossless stems (`.wav`, `.flac`) are automatically preferred over compressed duplicates. `(No Bass)`, `backing`, `instrumental`, `去贝斯` are backing tracks (useful only for `--mix` beat reference, never as bass input).
+- Only when no isolated bass stem exists, separate with local UVR6 Bass Dual Ensemble (`~/Projects/UVR6/bass-ensemble.sh "/path/mix.mp3" "$PWD/work/stems"`) or an installed Demucs `htdemucs_ft` setup. Link or convert the resolved bass source to `work/bass.wav` without overwriting user stems.
+
+## 2. Lock and audibly verify the tempo/downbeat grid
+
+```bash
+python3 "$SKILL_DIR/scripts/analyze_bass.py" work/bass.wav --out work/grid.json
+# Add --mix /path/to/no_bass_or_mix.wav for tighter drum beat tracking when aligned.
+python3 "$SKILL_DIR/scripts/slice_audition.py" --grid work/grid.json --bars 1-16
+```
+
+- `analyze_bass.py` estimates BPM, backtracked onsets, rest-gated note hints, sub-harmonic octave warnings, and unpitched percussive ghost-note candidates.
+- **Verify the grid by ear before transcribing notes:** listen to `work/chunks/bars_001_008_click.wav` (`Left = bass, Right = bar/beat click`). Confirm true BPM (check half/double tempo), time signature, pickup beats (`--pickup-beats`), and exact Measure 1 downbeat phase (`--downbeat`). Re-run `analyze_bass.py --bpm ... --meter ... --downbeat ... [--pickup-beats ...]` and regenerate all audition chunks:
+
+```bash
+python3 "$SKILL_DIR/scripts/slice_audition.py" --grid work/grid.json --chunk-bars 8
+```
+
+## 3. Transcribe every 8-bar chunk with Ear + `+12st` Octave Track + CQT Image
+
+Read [events.md](references/events.md) for JSON schema, tuning presets (`EADG`, `DADG`/Drop D, `EB`, `BEADG`, custom `open_midi`), pickup bars, double-stops, and technique codes. For each chunk in `work/chunks/manifest.json`, cross-check all three modalities:
+
+1. **Listen to `bars_XXX_YYY_click.wav`** (`L=bass, R=click`): hear real groove feel, syncopation across barlines, note releases/rests, staccato vs ring-out, ghost notes, slap/pop, hammer/pull, and slide-in/slide-out.
+2. **Listen to `bars_XXX_YYY_oct12.wav`** (`L=+12 semitone shifted bass, R=click`) whenever low `B0–A1` (`31–55Hz`) notes sound dark or pitch/semitone inflection is ambiguous.
+3. **Inspect `bars_XXX_YYY_cqt.png`** at full resolution: verify exact 16th-note attack alignment against vertical grid lines, check RMS envelope drops below the red silence gate (true rests—never sustain notes across silence), and confirm fundamentals (`B0=23`, `E1=28`) below 2nd harmonics when pYIN dots jump an octave high.
+
+Work systematically through **every** requested section (for long songs, lock global grid/key/tuning and main-riff fingerings first; parallel sub-agents may transcribe non-overlapping chunks and merge before running global fingering optimization). Log genuinely ambiguous measures in `work/review.md`.
+
+## 4. Apply ergonomic electric bass fingering rules (4-Fret Hand Box)
+
+Do **not** blindly force notes into frets `1–7` or sprinkle isolated open strings `0` inside mid-neck grooves. Follow electric bass biomechanics:
+
+1. **4-Fret Hand Box Continuity (`[p .. p+3]`):** Frets `3–9` on `E/A/D/G` are the prime electric bass sweet spot (warmer tone and lower fret tension than nut frets `1–2`). Keep phrases inside a 4-fret box (e.g. frets `5–8` or `4–7`) instead of jumping down to frets `1–3` on a thinner string.
+2. **Same-String Melodic Lines & Motif Consistency:** Play stepwise / minor-third melodic phrases (`1–4` semitones) on **one unified string** for consistent gauge timbre, and use identical fingerings for parallel motifs across measures—avoid 1-note string bounces (`D -> A -> D`).
+   ```text
+   Example A (Measures 61–63, B major / G# minor): M61 plays E#->C# as A8-A8-A4-A4; M62 plays A6-A6, E4-E4.
+   ❌ WRONG (M63 drops to D-string fret 3, breaking motif & crossing strings D3->A6):
+   G|-----------------|-----------------|-----------------|
+   D|-----------------|-----------------|-3---3-----------|
+   A|-8---8-----4---4-|-6---6-----------|---------6---6-4-|
+   E|-----------------|---------4---4---|-----------------|
+
+   ✅ RIGHT (M63 stays on A string 8->6->4, matching M61 motif & unified A-string tone):
+   G|-----------------|-----------------|-----------------|
+   D|-----------------|-----------------|-----------------|
+   A|-8---8-----4---4-|-6---6-----------|-8---8---6---6-4-|
+   E|-----------------|---------4---4---|-----------------|
+   ```
+3. **No Gratuitous Open Strings or Cross-String Reverse Stretches in Mid-Position Grooves:** When playing in frets `4–9`, never play a short/staccato note on an open string (`0`) before jumping back up to frets `7–8` (open strings ring with bright metallic timbre and complicate 8th-rest muting), and avoid backward cross-string jumps like `A6 -> D3` when `A6 -> A8` sits right under the hand.
+   ```text
+   Example B (Measures 106 & 109–111): D#->E# motif leading into G♮->D♮->D# and G#->E#->G♮.
+   ❌ WRONG (A6->D3 backward cross-string jump; isolated open G0 before jumping to G7-G8):
+        M106                 M109          M110            M111
+   G|-------------------|-------------|-0-----7-----8---|-----------------|
+   D|-------3-----------|---------3---|-----------------|-6---6---3---5---|
+   A|-6-----------------|-----6-------|-----------------|-----------------|
+   E|-----------3---6---|-------------|-----------------|-----------------|
+
+   ✅ RIGHT (A6->A8 same-string dyad; D5->G7->G8 all inside one [5..8] 4-fret hand box; D6-6-3-5 on D string):
+        M106                 M109          M110            M111
+   G|-------------------|-------------|-------7-----8---|-----------------|
+   D|-------------------|-------------|-5---------------|-6---6---3---5---|
+   A|-6-----8-----------|-----6---8---|-----------------|-----------------|
+   E|-----------3---6---|-------------|-----------------|-----------------|
+   ```
+4. **Run the Viterbi ergonomic optimizer/linter** on `work/events.json` to auto-assign or verify fingerings (use `"lock_fingering": true` on any intentionally fixed timbre/harmonic):
+   ```bash
+   python3 "$SKILL_DIR/scripts/optimize_fingering.py" work/events.json --in-place
+   ```
+
+## 5. Compile and run mandatory Stereo A/B auditory verification
+
+```bash
+python3 "$SKILL_DIR/scripts/build_bass_score.py" work/events.json --out output/bass_score --render
+python3 "$SKILL_DIR/scripts/render_ab.py" work/events.json --grid work/grid.json --out-dir work/ab
+```
+
+- `build_bass_score.py` validates string/fret/MIDI physics, key-signature enharmonic spelling (`b` vs `#` from `key_fifths`), beat-visible rest/note splitting, `<tuplet>` brackets, double-stop `<chord/>` tags, and ergonomic fingering lint; writes synchronized bass-clef + TAB `.musicxml` and sounding `.mid` (plus `.mscz`/`.pdf` if MuseScore succeeds—verify files exist on disk before claiming PDF/MSCZ output).
+- `render_ab.py` requires **no external SoundFont**; it synthesizes `work/events.json` directly into **co-axial stereo A/B chunks** (`Left = original isolated bass, Right = synthesized score + subtle beat click`) and writes `work/ab/report.json`.
+- **Mandatory closed-loop listening check:** inspect `work/ab/report.json` and **listen** to `work/ab/bars_XXX_YYY_ab.wav` across every distinct section and every flagged measure. Any wrong semitone, octave jump, missed attack during a rest, or note sustaining through silence causes an immediate left/right stereo clash—edit `work/events.json`, re-run `optimize_fingering.py`, `build_bass_score.py`, and `render_ab.py` until clean.

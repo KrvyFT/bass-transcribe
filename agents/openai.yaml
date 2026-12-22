@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bass Transcribe"
+  short_description: "Multimodal bass transcription into ergonomic notation, TAB & MIDI"
+  default_prompt: "Use $bass-transcribe to reuse or separate the bass stem, slice 8-bar click/octave/CQT audition packets, transcribe with ergonomic 4-fret hand-box TAB fingerings, and verify via stereo A/B audio playback."
