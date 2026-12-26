@@ -4,30 +4,12 @@
 - bars_XXX_YYY_oct12.wav : Stereo (L = +12 semitone octave-up bass for clear low-end pitch check, R = click)
 - bars_XXX_YYY_cqt.png   : High-res RMS envelope + CQT spectrogram + dynamic beat/16th grid + tempo/meter/key badges
 """
-import argparse, json, math, os, sys
+import argparse, json, math, sys
 from pathlib import Path
 
-
-def _ensure_audio_venv() -> None:
-    try:
-        import librosa, numpy, soundfile  # noqa: F401
-        from PIL import Image  # noqa: F401
-        return
-    except ImportError:
-        pass
-    if os.environ.get('_BASS_VENV_REEXEC') == '1':
-        return
-    for cand in (
-        os.environ.get('BASS_TRANSCRIBE_PYTHON'),
-        str(Path.home() / 'Projects/UVR6/.venv/bin/python'),
-    ):
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-            if Path(cand).resolve() != Path(sys.executable).resolve():
-                os.execve(cand, [cand, *sys.argv], dict(os.environ, _BASS_VENV_REEXEC='1'))
-
-
-_ensure_audio_venv()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootstrap as bs  # noqa: E402
+bs.maybe_reexec_in_cache_venv(('numpy', 'librosa', 'soundfile', 'PIL'))
 import timeline as tl  # noqa: E402
 
 NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
@@ -210,17 +192,24 @@ def main() -> None:
     p.add_argument('--bars', help='Optional bar range to slice, e.g. 1-16 or 0-8')
     p.add_argument('--no-octave', action='store_true', help='Skip +12st octave-up WAV generation')
     a = p.parse_args()
+    if a.chunk_bars < 1:
+        p.error('--chunk-bars must be >= 1')
 
     if not a.grid.is_file():
         p.error(f'Grid file not found: {a.grid}. Run analyze_bass.py first.')
-    grid = json.loads(a.grid.read_text())
+    grid = json.loads(a.grid.read_text(encoding='utf-8'))
 
     bass_path = a.bass or Path(grid['source'])
     if not bass_path.is_file():
         p.error(f'Bass audio not found: {bass_path}')
     mix_path = a.mix or (Path(grid['mix_source']) if grid.get('mix_source') else None)
 
-    import librosa, numpy as np, soundfile as sf
+    try:
+        import librosa, numpy as np, soundfile as sf
+        from PIL import Image  # noqa: F401
+    except ImportError:
+        boot = Path(__file__).resolve().parent / 'bootstrap.py'
+        p.error(f'Missing audio/image dependencies in the current Python environment. Run once: python3 "{boot}" --ensure')
 
     sr = 22050
     y_bass, _ = librosa.load(str(bass_path), sr=sr, mono=True)
@@ -288,31 +277,19 @@ def main() -> None:
 
         for b_num in range(cur, end_b + 1):
             b = b_map[b_num]
-            bs, be = b['start_sec'], b['end_sec']
+            bs = b['start_sec']
             badge = change_badges.get(b_num, '')
             is_chg = b_num in change_badges and b_num != cur
             bar_lines.append({'measure': b_num, 'time': bs, 'badge': badge, 'is_change': is_chg})
 
-            bar_dur = max(1e-6, be - bs)
-            if b['sig'][1] == 8 and b['sig'][0] >= 6 and b['sig'][0] % 3 == 0:
-                # Compound meter (6/8, 9/8, 12/8): click dotted-quarter beats
-                n_beats = b['sig'][0] // 3
-                step_sec = bar_dur / max(1, n_beats)
-                sub_div = 3
-            else:
-                n_beats = max(1, int(round(b['quarters'])))
-                step_sec = bar_dur / n_beats
-                sub_div = 4
-
-            for bi in range(n_beats):
-                bt = bs + bi * step_sec
+            b_beats, b_subs = tl.bar_beat_schedule(b)
+            for bi, bt in enumerate(b_beats):
                 if t0 - 1e-3 <= bt <= t1 + 1e-3:
                     click_events.append((bt, bi == 0 and b_num >= 1))
                     beat_times.append(bt)
-                for si in range(1, sub_div):
-                    st = bt + si * (step_sec / sub_div)
-                    if t0 <= st <= t1:
-                        sub16_times.append(st)
+            for st in b_subs:
+                if t0 <= st <= t1:
+                    sub16_times.append(st)
 
         click_ch = synth_click_track(len(seg_bass), sr, t0, click_events)
         if y_mix is not None and s0 < len(y_mix):
@@ -381,7 +358,7 @@ def main() -> None:
         'chunks': chunks_meta,
     }
     manifest_path = a.out_dir / 'manifest.json'
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     print(f'{manifest_path}: generated {len(chunks_meta)} dynamic multimodal audition chunks (bars {lo_bar}..{hi_bar})')
 
 

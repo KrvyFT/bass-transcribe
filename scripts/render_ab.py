@@ -1,35 +1,20 @@
 #!/usr/bin/env python3
-"""Zero-SoundFont bass synthesizer & stereo A/B verification tool for gpt6.3a auditory closed-loop review.
+"""Zero-SoundFont bass synthesizer & stereo A/B verification tool for auditory closed-loop review.
 
 Supports multi-tempo (tempo_changes with optional at_seconds anchors), multi-meter (meter_changes),
 multi-key (key_changes), and pickup bars via shared timeline.py.
 Also emits sync_points_44100 in report.json for Guitar Pro 8 BackingTrack alignment.
 """
-import argparse, json, math, os, sys, wave
+import argparse, hashlib, json, math, sys, wave
 from fractions import Fraction
 from pathlib import Path
 
-
-def _ensure_audio_venv() -> None:
-    try:
-        import librosa, numpy, soundfile  # noqa: F401
-        return
-    except ImportError:
-        pass
-    if os.environ.get('_BASS_VENV_REEXEC') == '1':
-        return
-    for cand in (
-        os.environ.get('BASS_TRANSCRIBE_PYTHON'),
-        str(Path.home() / 'Projects/UVR6/.venv/bin/python'),
-    ):
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-            if Path(cand).resolve() != Path(sys.executable).resolve():
-                os.execve(cand, [cand, *sys.argv], dict(os.environ, _BASS_VENV_REEXEC='1'))
-
-
-_ensure_audio_venv()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootstrap as bs  # noqa: E402
+bs.maybe_reexec_in_cache_venv(('numpy', 'librosa', 'soundfile'))
 import timeline as tl  # noqa: E402
+
+CACHE_VERSION = 2
 
 
 def write_wav_pcm16(path: Path, data, sr: int) -> None:
@@ -45,8 +30,8 @@ def write_wav_pcm16(path: Path, data, sr: int) -> None:
         wf.writeframes(pcm.tobytes())
 
 
-def build_score_schedule(obj: dict, anchor_sec: float = 0.0):
-    bars_info = tl.build_timeline(obj, default_anchor_sec=anchor_sec)
+def build_score_schedule(obj: dict, anchor_sec: float = 0.0, total_duration: float | None = None):
+    bars_info = tl.build_timeline(obj, default_anchor_sec=anchor_sec, total_duration=total_duration)
     b_map = {b['measure']: b for b in bars_info}
 
     scheduled = []
@@ -167,13 +152,8 @@ def synth_bass_track(bars_info: list[dict], scheduled: list[dict], total_sec: fl
         for b in bars_info:
             if b['measure'] < 1:
                 continue
-            if b['sig'][1] == 8 and b['sig'][0] >= 6 and b['sig'][0] % 3 == 0:
-                n_beats = b['sig'][0] // 3
-            else:
-                n_beats = max(1, int(round(b['quarters'])))
-            step = (b['end_sec'] - b['start_sec']) / n_beats
-            for bi in range(n_beats):
-                bt = b['start_sec'] + bi * step
+            b_times, _ = tl.bar_beat_schedule(b)
+            for bi, bt in enumerate(b_times):
                 idx = int(round(bt * sr))
                 burst = b_hi if bi == 0 else b_lo
                 if 0 <= idx < n_total:
@@ -192,28 +172,42 @@ def analyze_discrepancies(
     silence_db: float,
     cache_path: Path | None = None,
     bar_filter: tuple[int, int] | None = None,
+    pyin_fmin: float = 29.0,
 ):
     import librosa, numpy as np
 
     hop = 256
+    rms_frame = 1024
     sr_p = 11025
-    cached = None
+    pyin_fmax = 440.0
+    pyin_frame = 2048
+    pyin_hop = 128
+    audio_sha256 = hashlib.sha256(np.ascontiguousarray(y_orig, dtype=np.float32).tobytes()).hexdigest()
+
+    rms_db = frame_t = f0_arr = prob_arr = tp_arr = None
     if cache_path and cache_path.is_file():
         try:
-            z = np.load(str(cache_path))
-            if int(z['sr']) == sr and int(z['orig_len']) == len(y_orig):
-                cached = z
+            with np.load(str(cache_path)) as z:
+                if (
+                    int(z['cache_version']) == CACHE_VERSION
+                    and str(z['audio_sha256']) == audio_sha256
+                    and int(z['sr']) == sr
+                    and int(z['orig_len']) == len(y_orig)
+                    and int(z['hop']) == hop
+                    and int(z['rms_frame']) == rms_frame
+                    and float(z['pyin_fmin']) == float(pyin_fmin)
+                    and float(z['pyin_fmax']) == float(pyin_fmax)
+                ):
+                    rms_db = z['rms_db'].copy()
+                    frame_t = z['frame_t'].copy()
+                    f0_arr = z['f0_arr'].copy()
+                    prob_arr = z['prob_arr'].copy()
+                    tp_arr = z['tp_arr'].copy()
         except Exception:
-            cached = None
+            rms_db = None
 
-    if cached is not None:
-        rms_db = cached['rms_db']
-        frame_t = cached['frame_t']
-        f0_arr = cached['f0_arr']
-        prob_arr = cached['prob_arr']
-        tp_arr = cached['tp_arr']
-    else:
-        rms = librosa.feature.rms(y=y_orig, frame_length=1024, hop_length=hop, center=True)[0]
+    if rms_db is None:
+        rms = librosa.feature.rms(y=y_orig, frame_length=rms_frame, hop_length=hop, center=True)[0]
         rms_db = librosa.amplitude_to_db(np.maximum(rms, 1e-10), ref=float(np.max(rms)) if np.max(rms) > 0 else 1.0)
         frame_t = librosa.frames_to_time(np.arange(len(rms_db)), sr=sr, hop_length=hop)
 
@@ -224,8 +218,10 @@ def analyze_discrepancies(
         for st in range(0, len(y_p), chunk):
             sp = min(st + chunk, len(y_p))
             lo, hi = max(0, st - pad), min(len(y_p), sp + pad)
-            f0, _, pr = librosa.pyin(y_p[lo:hi], fmin=29.0, fmax=440.0, sr=sr_p, frame_length=2048, hop_length=128, fill_na=np.nan)
-            tp = lo / sr_p + librosa.frames_to_time(np.arange(len(f0)), sr=sr_p, hop_length=128)
+            f0, _, pr = librosa.pyin(
+                y_p[lo:hi], fmin=pyin_fmin, fmax=pyin_fmax, sr=sr_p, frame_length=pyin_frame, hop_length=pyin_hop, fill_na=np.nan
+            )
+            tp = lo / sr_p + librosa.frames_to_time(np.arange(len(f0)), sr=sr_p, hop_length=pyin_hop)
             keep = (tp >= st / sr_p) & (tp < sp / sr_p)
             f0_l.extend(f0[keep])
             prob_l.extend(pr[keep])
@@ -236,8 +232,14 @@ def analyze_discrepancies(
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 np.savez(
                     str(cache_path),
+                    cache_version=np.array(CACHE_VERSION),
+                    audio_sha256=np.array(audio_sha256),
                     sr=np.array(sr),
                     orig_len=np.array(len(y_orig)),
+                    hop=np.array(hop),
+                    rms_frame=np.array(rms_frame),
+                    pyin_fmin=np.array(pyin_fmin),
+                    pyin_fmax=np.array(pyin_fmax),
                     rms_db=rms_db,
                     frame_t=frame_t,
                     f0_arr=f0_arr,
@@ -272,12 +274,19 @@ def analyze_discrepancies(
         missed_ratio = float(np.mean(aud_act & (~sc_act)))
         bleed_ratio = float(np.mean(sc_act & aud_sil))
 
-        bar_evs = [e for e in scheduled if e['measure'] == b['measure'] and e.get('tech', 'normal') != 'ghost']
+        bar_evs = [
+            e for e in scheduled
+            if e['start_sec'] < b1 and e['end_sec'] > b0 and e.get('tech', 'normal') != 'ghost'
+        ]
         pitch_flags = []
         for ev in bar_evs:
+            win_start = max(ev['start_sec'] + 0.025, b0)
+            win_end = min(ev['end_sec'] - 0.01, b1)
+            if win_end <= win_start:
+                continue
             pm = (
-                (tp_arr >= ev['start_sec'] + 0.025)
-                & (tp_arr <= ev['end_sec'] - 0.01)
+                (tp_arr >= win_start)
+                & (tp_arr <= win_end)
                 & np.isfinite(f0_arr)
                 & (prob_arr >= 0.25)
             )
@@ -287,10 +296,19 @@ def analyze_discrepancies(
             diff = round(med_midi - ev['midi'], 1)
             pc_diff = abs((round(med_midi) - ev['midi']) % 12)
             pc_diff = min(pc_diff, 12 - pc_diff)
+            ev_label = (
+                f'beat {ev["beat"]}'
+                if ev['measure'] == b['measure']
+                else f'sustain from M{ev["measure"]} beat {ev["beat"]}'
+            )
             if pc_diff >= 1:
-                pitch_flags.append(f'beat {ev["beat"]}: score MIDI {ev["midi"]} vs audio pYIN ~{round(med_midi)} ({diff:+.1f} st)')
-            elif abs(abs(diff) - 12.0) <= 1.2 and round(med_midi) < ev['midi']:
-                pitch_flags.append(f'beat {ev["beat"]}: score MIDI {ev["midi"]} may be +1 octave too high (audio ~{round(med_midi)})')
+                pitch_flags.append(f'{ev_label}: score MIDI {ev["midi"]} vs audio pYIN ~{round(med_midi)} ({diff:+.1f} st)')
+            elif abs(diff) >= 10.8:
+                direction = 'too high' if round(med_midi) < ev['midi'] else 'too low'
+                octs = max(1, int(round(abs(diff) / 12.0)))
+                pitch_flags.append(
+                    f'{ev_label}: suspected octave mismatch (score MIDI {ev["midi"]} may be {octs} oct {direction} vs audio pYIN ~{round(med_midi)}; verify by ear/CQT)'
+                )
 
         issues = []
         if missed_ratio >= 0.18:
@@ -330,58 +348,94 @@ def main() -> None:
     p.add_argument('--sr', type=int, default=16000, help='Output sample rate in Hz (default: 16000; preserves 8kHz bandwidth without bloating size)')
     p.add_argument('--no-cache', action='store_true', help='Ignore cached original-bass RMS/pYIN analysis')
     p.add_argument('--no-full', action='store_true', help='Skip writing full_ab_stereo.wav to save disk space and time')
+    p.add_argument('--preview-only', action='store_true', help='Synthesize standalone bass preview without comparing against original audio')
     a = p.parse_args()
+    if a.chunk_bars < 1:
+        p.error('--chunk-bars must be >= 1')
 
-    obj = json.loads(a.events.read_text())
+    obj = json.loads(a.events.read_text(encoding='utf-8'))
     if isinstance(obj, list):
         obj = {'events': obj}
 
-    grid = json.loads(a.grid.read_text()) if a.grid and a.grid.is_file() else {}
-    # Inherit anchors / tempo_changes / meter_changes / key_changes from grid if omitted in events.json
-    for fld in ('tempo_changes', 'meter_changes', 'key_changes', 'anchors', 'pickup_beats'):
+    grid = json.loads(a.grid.read_text(encoding='utf-8')) if a.grid and a.grid.is_file() else {}
+    # Inherit anchors / tempo_changes / meter_changes / key_changes / beat_groups from grid if omitted in events.json
+    for fld in ('tempo_changes', 'meter_changes', 'key_changes', 'anchors', 'pickup_beats', 'beat_groups'):
         if fld not in obj and fld in grid:
             obj[fld] = grid[fld]
     if 'first_downbeat' not in obj and 'first_downbeat' in grid:
         obj['first_downbeat'] = grid['first_downbeat']
 
+    _, opens = tl.resolve_opens(obj)
+    pyin_fmin = tl.min_pitch_hz_for_opens(opens)
+
     anchor = a.downbeat if a.downbeat is not None else float(obj.get('first_downbeat', 0.0))
     if a.downbeat is not None:
         obj['first_downbeat'] = a.downbeat
     silence_db = float(grid.get('silence_gate_db', -38.0))
-    bass_path = a.bass or (Path(grid['source']) if grid.get('source') else None)
-
-    bars_info, scheduled = build_score_schedule(obj, anchor_sec=anchor)
-    sync_points = tl.compute_sync_points(bars_info, sample_rate=44100)
-    score_end = max([b['end_sec'] for b in bars_info] + [0.5])
+    bass_path = None
+    if not a.preview_only:
+        if a.bass is not None:
+            if not a.bass.is_file():
+                p.error(f'Original bass audio not found: {a.bass}')
+            bass_path = a.bass
+        elif grid.get('source'):
+            cand_bass = Path(grid['source'])
+            if not cand_bass.is_file():
+                p.error(f'Original bass audio referenced by grid not found: {cand_bass}')
+            bass_path = cand_bass
+    if a.bars and bass_path is None:
+        p.error('--bars requires original bass audio (omit --preview-only and provide --bass or --grid)')
 
     sr = max(12000, int(a.sr))
     a.out_dir.mkdir(parents=True, exist_ok=True)
 
-    if bass_path and bass_path.is_file():
-        import librosa, numpy as np
+    if bass_path is not None:
+        try:
+            import librosa, numpy as np
+        except ImportError:
+            boot = Path(__file__).resolve().parent / 'bootstrap.py'
+            p.error(f'Missing audio dependencies in the current Python environment. Run once: python3 "{boot}" --ensure')
         y_orig, _ = librosa.load(str(bass_path), sr=sr, mono=True)
         peak = float(np.max(np.abs(y_orig)))
         if peak > 1e-8:
             y_orig = (y_orig / peak * 0.78).astype(np.float32)
-        total_sec = max(len(y_orig) / sr, score_end)
+        audio_dur = len(y_orig) / sr
+
+        # Compute score-only duration first, then extend verification timeline across the full audio length
+        score_only_bars, _ = build_score_schedule(obj, anchor_sec=anchor)
+        score_end = max([b['end_sec'] for b in score_only_bars] + [0.5])
+        bars_info, scheduled = build_score_schedule(obj, anchor_sec=anchor, total_duration=audio_dur)
+        sync_points = tl.compute_sync_points(bars_info, sample_rate=44100)
+        total_sec = max(audio_dur, score_end, bars_info[-1]['end_sec'])
 
         m_list = [b['measure'] for b in bars_info]
-        lo_m, hi_m = min(m_list), max(m_list)
+        min_m, max_m = min(m_list), max(m_list)
+        lo_m, hi_m = min_m, max_m
         bar_filter = None
         if a.bars:
             if '-' in a.bars:
                 s_lo, s_hi = a.bars.split('-', 1)
-                lo_m, hi_m = max(lo_m, int(s_lo)), min(hi_m, int(s_hi))
+                raw_lo, raw_hi = int(s_lo), int(s_hi)
             else:
-                lo_m = hi_m = int(a.bars)
+                raw_lo = raw_hi = int(a.bars)
+            if raw_lo > raw_hi:
+                p.error(f'Invalid --bars range {a.bars!r}: start must be <= end')
+            lo_m, hi_m = max(min_m, raw_lo), min(max_m, raw_hi)
+            if lo_m > hi_m:
+                p.error(f'--bars range {a.bars!r} is outside score measures {min_m}..{max_m}')
             bar_filter = (lo_m, hi_m)
 
-        # Incremental mode: when --bars is specified, only synthesize events intersecting [lo_m, hi_m]
-        sched_render = (
-            [e for e in scheduled if lo_m - 1 <= e['measure'] <= hi_m + 1]
-            if bar_filter is not None
-            else scheduled
-        )
+        b_map = {b['measure']: b for b in bars_info}
+        # Incremental mode: include any event whose sounding interval overlaps [lo_m, hi_m] (including multi-bar sustains)
+        if bar_filter is not None:
+            range_start_tick = b_map[lo_m]['start_tick']
+            range_end_tick = b_map[hi_m]['end_tick']
+            sched_render = [
+                e for e in scheduled
+                if e['start_tick'] < range_end_tick and e['end_tick'] > range_start_tick
+            ]
+        else:
+            sched_render = scheduled
         y_synth = synth_bass_track(bars_info, sched_render, total_sec, sr=sr, with_click=True)
         y_orig_pad = np.pad(y_orig, (0, len(y_synth) - len(y_orig))) if len(y_orig) < len(y_synth) else y_orig[: len(y_synth)]
 
@@ -390,7 +444,6 @@ def main() -> None:
             full_ab = a.out_dir / 'full_ab_stereo.wav'
             write_wav_pcm16(full_ab, np.stack([y_orig_pad, y_synth], axis=1), sr)
 
-        b_map = {b['measure']: b for b in bars_info}
         chunk_files = []
         cur = lo_m
         while cur <= hi_m:
@@ -410,13 +463,20 @@ def main() -> None:
         cache_file = None if a.no_cache else (a.out_dir / '.orig_analysis_cache.npz')
         flagged = analyze_discrepancies(
             y_orig, sr, bars_info, sched_render, silence_db,
-            cache_path=cache_file, bar_filter=bar_filter,
+            cache_path=cache_file, bar_filter=bar_filter, pyin_fmin=pyin_fmin,
         )
+        verified_dur = max(0.0, min(audio_dur, b_map[hi_m]['end_sec']) - max(0.0, b_map[lo_m]['start_sec']))
+        unscored_sec = round(max(0.0, audio_dur - score_end), 3)
         report = {
             'bass_source': str(bass_path.resolve()),
             'sample_rate': sr,
             'first_downbeat': anchor,
             'bar_range': f'{lo_m}-{hi_m}',
+            'audio_duration_seconds': round(audio_dur, 3),
+            'score_duration_seconds': round(score_end, 3),
+            'verified_duration_seconds': round(verified_dur, 3),
+            'unscored_audio_seconds': unscored_sec,
+            'coverage_complete': bar_filter is None and unscored_sec <= 0.5,
             'full_ab_stereo_wav': str(full_ab) if full_ab else None,
             'channel_layout': 'Left = original isolated bass, Right = synthesized score + subtle beat click',
             'sync_points_44100': sync_points,
@@ -426,7 +486,7 @@ def main() -> None:
         }
         rep_name = f'report_{lo_m:03d}_{hi_m:03d}.json' if bar_filter is not None else 'report.json'
         rep_path = a.out_dir / rep_name
-        rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+        rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         label = str(full_ab) if full_ab else str(rep_path)
         print(f'{label} ({len(chunk_files)} stereo A/B chunks @ {sr}Hz, {len(sync_points)} sync points in {a.out_dir})')
         if flagged:
@@ -436,6 +496,12 @@ def main() -> None:
         else:
             print('Acoustic A/B check: 0 flagged measures (still verify key sections by ear in stereo A/B chunks).')
     else:
+        try:
+            import numpy as np  # noqa: F401
+        except ImportError:
+            p.error('Missing numpy in the current Python environment. Run: python3 -m pip install numpy')
+        bars_info, scheduled = build_score_schedule(obj, anchor_sec=anchor)
+        score_end = max([b['end_sec'] for b in bars_info] + [0.5])
         y_synth = synth_bass_track(bars_info, scheduled, score_end + 0.2, sr=sr, with_click=False)
         preview = a.out_dir / 'synth_preview.wav'
         write_wav_pcm16(preview, y_synth, sr)

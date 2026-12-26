@@ -7,38 +7,50 @@ Bass Transcribe turns an isolated electric bass recording into an editable score
 
 ## Features
 
-- **Reuse existing stems first:** automatically discover matching bass tracks and prefer lossless duplicates. Never confuse a `No Bass` backing track with the bass stem or repeat separation when the right stem already exists.
-- **Audio and rhythm analysis:** candidate tempo/downbeat grid, pitch hints, octave diagnostics, transient/rest and ghost-note candidates.
+- **Upfront intake & stem verification:** proactively asks which final export formats you want (MusicXML / MIDI / Guitar Pro-ready sync package) before starting, automatically detects lossless bass stems, and asks you to provide the isolated bass track (and original mix) whenever they are missing from the directory—no UVR/Demucs or MuseScore dependency required.
+- **Audio, structure & math-rock analysis:** dedicated tempo, time-signature (including odd/additive meters like `5/8`, `7/8`, `5/4`, `9/8`, `11/8`, `13/8` with `beat_groups`), and key/modulation analyzer (`analyze_structure.py`), plus candidate beat grid, pitch hints, octave diagnostics, transient/rest and ghost-note candidates.
 - **Multimodal audition:** eight-bar stereo bass/click WAVs, octave-up WAVs and CQT spectrogram images.
 - **Ergonomic fingering:** Viterbi optimization, four-fret hand-box continuity, motif consistency and locked fingerings when appropriate.
 - **Multiple tunings:** standard four-, five- and six-string bass, Drop D, half-step down, D standard, Drop A and custom open-string MIDI pitches.
 - **Music notation:** bass clef, TAB, rests, ties, triplets, pickups, double-stops, section labels and common bass articulations.
 - **Closed-loop verification:** stereo original/synthesized A/B audio plus a discrepancy report, without requiring an external SoundFont.
-- **Export:** MusicXML, MIDI and, when MuseScore is available and export succeeds, PDF and MSCZ.
+- **Export:** pure-Python MusicXML (synchronized bass clef + TAB, ready for Guitar Pro 8 / TuxGuitar / DAWs) and sounding MIDI, with zero MuseScore or external SoundFont dependency. Works on Linux, macOS, and Windows.
 
 ## Installation
 
 Install the skill directly into Codex's skills directory:
 
+Linux / macOS:
+
 ```bash
-git clone https://github.com/KrvyFT/bass-transcribe.git "${CODEX_HOME:-$HOME/.codex}/skills/bass-transcribe"
+git clone https://github.com/Antaresvy/bass-transcribe.git "${CODEX_HOME:-$HOME/.codex}/skills/bass-transcribe"
+```
+
+Windows (PowerShell):
+
+```powershell
+git clone https://github.com/Antaresvy/bass-transcribe.git "$env:USERPROFILE\.codex\skills\bass-transcribe"
 ```
 
 If the destination already contains a skill, review or back it up before replacing it. Start a new Codex session after installation so that Codex can discover the skill.
 
 ### Audio dependencies
 
-Python 3.11+ is recommended. Install the audio analysis dependencies into a virtual environment:
+Python 3.11+ is recommended (works on Linux, macOS, and Windows). On first use, run the built-in environment bootstrapper:
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install numpy librosa soundfile pillow
-export BASS_TRANSCRIBE_PYTHON="$PWD/.venv/bin/python"
+# Linux / macOS
+python3 "$SKILL_DIR/scripts/bootstrap.py" --ensure
+# Windows (PowerShell)
+python "$env:USERPROFILE\.codex\skills\bass-transcribe\scripts\bootstrap.py" --ensure
 ```
 
-The audio scripts also recognize an existing `~/Projects/UVR6/.venv/bin/python` environment. FFmpeg is useful for decoding additional audio formats. MuseScore (e.g. `mscore`, `musescore4`) is optional for PDF and MSCZ export.
+- If your active Python already has `numpy`, `librosa`, `soundfile`, and `pillow`, it is reused immediately.
+- Otherwise, `bootstrap.py` automatically creates and caches an isolated virtual environment (`~/.cache/bass-transcribe/venv` on Linux/macOS, `%LOCALAPPDATA%\bass-transcribe\venv` on Windows) and installs [requirements.txt](requirements.txt) without touching system Python (safe on Arch Linux / PEP 668). Subsequent runs reuse the cached environment without re-installing.
 
-If no isolated bass stem exists, install a suitable separator such as [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) or Demucs. The skill can reuse a local UVR6 Bass Dual Ensemble workflow when installed; it does not bundle model weights or automatically require a cloud service.
+FFmpeg is optional and useful for decoding compressed formats (`.mp3`, `.m4a`); lossless `.wav`/`.flac` work out of the box. No MuseScore, SoundFont, UVR, or Demucs installation is required.
+
+This skill does **not** bundle or depend on UVR / Demucs stem separation. Provide an isolated bass stem (plus the original mix or `No Bass` backing track for tighter beat tracking); if either is missing in the target folder, the agent will ask you to supply it before proceeding.
 
 ## Use in Codex
 
@@ -47,15 +59,15 @@ Invoke the skill with a source file or directory, for example:
 ```text
 $bass-transcribe Transcribe the bass part in /path/to/song-folder.
 Reuse the existing Bass stem, use standard 5-string tuning (BEADG),
-and export MusicXML, MIDI, PDF, and MSCZ.
+and export MusicXML and MIDI (plus Guitar Pro 8 sync points).
 ```
 
 中文示例：
 
 ```text
 $bass-transcribe 帮我扒这个文件夹里的贝斯谱。
-已有 Bass 分离轨就直接复用，不要再次分离。
-使用符合原曲音高的四弦或五弦指法，导出 MusicXML、MIDI、PDF 和 MSCZ。
+已有 Bass 分离轨就直接复用，使用符合原曲音高的四弦或五弦指法，
+导出 MusicXML 和 MIDI（用于 Guitar Pro 8 导入）。
 ```
 
 ## Workflow
@@ -79,7 +91,7 @@ python3 "$SKILL_DIR/scripts/slice_audition.py" --grid work/grid.json --chunk-bar
 
 # 5. Optimize fingering, compile the score and compare it with the original.
 python3 "$SKILL_DIR/scripts/optimize_fingering.py" work/events.json --in-place
-python3 "$SKILL_DIR/scripts/build_bass_score.py" work/events.json --out output/bass_score --render
+python3 "$SKILL_DIR/scripts/build_bass_score.py" work/events.json --out output/bass_score
 python3 "$SKILL_DIR/scripts/render_ab.py" work/events.json --grid work/grid.json --out-dir work/ab
 ```
 
@@ -111,11 +123,15 @@ See [the full event schema](references/events.md) for pickup measures, custom tu
 SKILL.md                     # Codex workflow and accuracy guidelines
 agents/openai.yaml           # Skill invocation metadata
 references/events.md         # Event schema and fingering reference
-scripts/find_stems.py         # Discover existing separated tracks
+requirements.txt              # Python audio/image dependencies
+scripts/bootstrap.py          # Self-test & cached venv bootstrapper
+scripts/timeline.py           # Shared multi-tempo, meter, key & anchor timeline
+scripts/find_stems.py         # Discover existing bass & mix/backing tracks
+scripts/analyze_structure.py  # Tempo, meter (incl. odd math-rock beat_groups) & key analyzer
 scripts/analyze_bass.py       # Candidate rhythm and pitch analysis
 scripts/slice_audition.py     # Click, octave-up and CQT audition packets
 scripts/optimize_fingering.py # Ergonomic fingering optimizer/linter
-scripts/build_bass_score.py   # MusicXML/MIDI and optional MuseScore exports
+scripts/build_bass_score.py   # Pure-Python MusicXML & MIDI compiler (no MuseScore needed)
 scripts/render_ab.py          # Stereo A/B synthesis and discrepancy report
 tests/test_workflow.py        # Regression and end-to-end tests
 ```

@@ -1,30 +1,46 @@
 ---
 name: bass-transcribe
-description: Use when extracting or transcribing an electric bass guitar part from audio into accurate standard notation, ergonomic 4/5/6-string TAB, MusicXML, MIDI, PDF, or MuseScore scores, including requests to 扒贝斯谱 or check existing bass stems.
+description: Use when extracting or transcribing an electric bass guitar part from audio into accurate standard notation, ergonomic 4/5/6-string TAB, MusicXML, MIDI, or Guitar Pro-ready scores, including requests to 扒贝斯谱 or check existing bass stems.
 ---
 
 # Band Bass Transcription (Multimodal Audio-Visual Closed Loop)
 
-Produce a faithful, ergonomically playable bass score—never a raw machine pitch dump. Keep input audio untouched and store intermediate files in `work/` alongside `output/`. Resolve all `scripts/` and `references/` paths relative to **this skill directory** (`SKILL_DIR=~/.codex/skills/bass-transcribe`); audio scripts auto-switch to `~/Projects/UVR6/.venv/bin/python` when available.
+Produce a faithful, ergonomically playable bass score—never a raw machine pitch dump. Keep input audio untouched and store intermediate files in `work/` alongside `output/`. Resolve all `scripts/` and `references/` paths relative to **this skill directory** (`SKILL_DIR="${CODEX_HOME:-$HOME/.codex}/skills/bass-transcribe"` on Linux/macOS, or `$env:USERPROFILE\.codex\skills\bass-transcribe` on Windows). Never depend on UVR, MuseScore, or external project virtualenvs.
 
-## 1. Reuse existing stems first
+## 1. Confirm export formats, check input audio & bootstrap Python env
+
+Before running analysis or transcription:
+
+1. **Ask the user which final export formats they want** (unless already stated in the request): e.g. **MusicXML** (`.musicxml`, imports cleanly into Guitar Pro 8 / TuxGuitar / DAWs), **Guitar Pro 8 synced package** (`.musicxml` + `sync_points_44100`), and/or **MIDI** (`.mid`). Note that all native exports are pure Python with zero MuseScore dependency.
+2. **Check the target directory for existing audio tracks:**
 
 ```bash
-python3 "$SKILL_DIR/scripts/find_stems.py" "/path/to/song.mp3"
+python3 "$SKILL_DIR/scripts/find_stems.py" "/path/to/song-or-folder"
 ```
 
-- **If a matching bass stem exists, use it directly—never re-run separation just because the full mix is also present.** Lossless stems (`.wav`, `.flac`) are automatically preferred over compressed duplicates. `(No Bass)`, `backing`, `instrumental`, `去贝斯` are backing tracks (useful only for `--mix` beat reference, never as bass input).
-- Only when no isolated bass stem exists, separate with local UVR6 Bass Dual Ensemble (`~/Projects/UVR6/bass-ensemble.sh "/path/mix.mp3" "$PWD/work/stems"`) or an installed Demucs `htdemucs_ft` setup. Link or convert the resolved bass source to `work/bass.wav` without overwriting user stems.
+- **If a matching isolated bass stem exists (`status: "reuse"`), use it directly.** Lossless stems (`.wav`, `.flac`) are automatically preferred over compressed duplicates. `(No Bass)`, `backing`, `instrumental`, `去贝斯` are backing tracks (useful only for `--mix` beat reference, never as bass input). Link or convert the resolved bass source to `work/bass.wav` without overwriting user stems.
+- **If `needs_user_audio: true` (`missing_inputs` includes `bass_stem` and/or `original_mix`), stop and ask the user to provide the missing isolated bass track (and original mix / backing track for tighter beat alignment).** Do **not** depend on or invoke UVR/Demucs to separate stems automatically. Combine the missing-audio request and the export-format question into one concise prompt when both are needed.
+3. **Ensure the Python audio environment is ready (once, cached in `~/.cache/bass-transcribe/venv` if active Python lacks deps):**
+
+```bash
+python3 "$SKILL_DIR/scripts/bootstrap.py" --ensure
+```
+
+Use the `"python"` path returned by `bootstrap.py` (`AUDIO_PY`) to run `analyze_bass.py`, `slice_audition.py`, and `render_ab.py` (it reuses the active Python if `numpy`, `librosa`, `soundfile`, `pillow` are already installed, or automatically creates/reuses `~/.cache/bass-transcribe/venv` without touching system Python).
 
 ## 2. Lock and audibly verify the tempo/downbeat grid
 
 ```bash
-python3 "$SKILL_DIR/scripts/analyze_bass.py" work/bass.wav --out work/grid.json
+# Optional dedicated tempo / meter (incl. odd math-rock beat_groups) / key detector:
+"$AUDIO_PY" "$SKILL_DIR/scripts/analyze_structure.py" /path/to/mix_or_bass.wav --mode auto --out work/structure.json --emit-tempo-map work/tempo_map.json
+# Use --mode math_rock for odd/additive meters (5/8, 7/8, 5/4, 9/8, 11/8, 13/8) and frequent section changes.
+"$AUDIO_PY" "$SKILL_DIR/scripts/analyze_bass.py" work/bass.wav --out work/grid.json
 # Add --mix /path/to/no_bass_or_mix.wav for tighter drum beat tracking when aligned.
-python3 "$SKILL_DIR/scripts/slice_audition.py" --grid work/grid.json --bars 1-16
+"$AUDIO_PY" "$SKILL_DIR/scripts/slice_audition.py" --grid work/grid.json --bars 1-16
 ```
 
-- `analyze_bass.py` estimates BPM, sliding-window multi-tempo candidate segments (`tempo_segments_candidate` / `multi_tempo_warning`), backtracked onsets, rest-gated note hints, sub-harmonic octave warnings, and unpitched percussive ghost-note candidates.
+- **Ask the user when structure analysis is uncertain:** if `work/structure.json` reports `needs_user_confirmation: true` (e.g. low meter/key confidence, close `6/8` vs `12/8` vs `4/4` candidates, or noisy multi-meter switches between `auto` and `math_rock`), **do not silently guess**—present the concise candidate options (BPM, meter/beat_groups, key, steady vs mixed-meter) and ask the user which one to lock in before building `work/grid.json` and transcribing notes.
+- `analyze_bass.py` estimates BPM, sliding-window multi-tempo candidate segments (`tempo_segments_candidate` / `multi_tempo_warning`), backtracked onsets, rest-gated note hints, sub-harmonic octave warnings, `tech_hint` candidates (`slap`, `pop`, `hammer`, `pull`), and unpitched percussive ghost-note candidates.
 - **Verify the grid by ear before transcribing notes:** listen to `work/chunks/bars_001_008_click.wav` (`Left = bass, Right = bar/beat click`). Confirm true BPM (check half/double tempo and **every** tempo change across sections), time signature changes (`meter_changes`), key signature changes (`key_changes`), pickup beats (`--pickup-beats`), and exact Measure 1 downbeat phase (`--downbeat`).
 - **For multi-tempo, multi-meter, or multi-key songs**, write `work/tempo_map.json` (with `bpm`, `time_signature`, `key_fifths`, `first_downbeat`, `tempo_changes` including optional `at_seconds` anchors to eliminate drift, `meter_changes`, `key_changes`, and `anchors`), then rebuild the unified timeline and all audition chunks:
 
@@ -91,12 +107,12 @@ Do **not** blindly force notes into frets `1–7` or sprinkle isolated open stri
 ## 5. Compile and run targeted incremental Stereo A/B verification
 
 ```bash
-python3 "$SKILL_DIR/scripts/build_bass_score.py" work/events.json --out output/bass_score --render
+python3 "$SKILL_DIR/scripts/build_bass_score.py" work/events.json --out output/bass_score
 python3 "$SKILL_DIR/scripts/render_ab.py" work/events.json --grid work/grid.json --out-dir work/ab
 # On follow-up edits, re-check ONLY the changed bars (uses cached original RMS/pYIN):
 python3 "$SKILL_DIR/scripts/render_ab.py" work/events.json --grid work/grid.json --out-dir work/ab --bars 33-48
 ```
 
-- `build_bass_score.py` validates string/fret/MIDI physics, key-signature enharmonic spelling (`b` vs `#` from `key_fifths` / `key_changes`), beat-visible rest/note splitting, `<tuplet>` brackets, double-stop `<chord/>` tags, and ergonomic fingering lint; writes synchronized bass-clef + TAB `.musicxml` and sounding `.mid` (plus `.mscz`/`.pdf` if MuseScore succeeds—verify files exist on disk before claiming PDF/MSCZ output).
+- `build_bass_score.py` validates string/fret/MIDI physics, key-signature enharmonic spelling (`b` vs `#` from `key_fifths` / `key_changes`), beat-visible rest/note splitting, `<tuplet>` brackets, double-stop `<chord/>` tags, and ergonomic fingering lint; atomically writes synchronized bass-clef + TAB `.musicxml` and sounding `.mid` with zero external score-editor dependency (for Guitar Pro 8 workflows, deliver `.musicxml` alongside `sync_points_44100` from `work/ab/report.json`).
 - `render_ab.py` requires **no external SoundFont**; it caches original bass RMS/pYIN in `work/ab/.orig_analysis_cache.npz`, defaults to **16-bar stereo chunks @ 16kHz** (`Left = original isolated bass, Right = synthesized score + subtle beat click`), and writes `work/ab/report.json` (plus `sync_points_44100`).
 - **Targeted A/B listening (saves ~80% audio tokens):** do **not** listen to every chunk sequentially. Listen only to: (1) highest-severity `flagged_measures` in `report.json`, (2) one short clip per unique section + tempo/meter seams. Keep audio at `16kHz` stereo directly (do not downsample to `8kHz`). After editing `work/events.json`, re-run `render_ab.py --bars <edited_range>` and re-listen only to the edited bars before running the final `optimize_fingering.py` + `build_bass_score.py`.

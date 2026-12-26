@@ -10,6 +10,48 @@ from pathlib import Path
 
 D = 960  # ticks per quarter note
 
+TUNINGS = {
+    'EADG': [43, 38, 33, 28],
+    'DADG': [43, 38, 33, 26],
+    'DROP_D': [43, 38, 33, 26],
+    'EB': [42, 37, 32, 27],
+    'HALF_STEP_DOWN': [42, 37, 32, 27],
+    'DGCF': [41, 36, 31, 26],
+    'D_STANDARD': [41, 36, 31, 26],
+    'BEADG': [43, 38, 33, 28, 23],
+    'AEADG': [43, 38, 33, 28, 21],
+    'DROP_A': [43, 38, 33, 28, 21],
+    'BEADGC': [48, 43, 38, 33, 28, 23],
+}
+
+
+def resolve_opens(obj: dict, tuning_arg: str | None = None, open_midi_arg: str | None = None) -> tuple[str, list[int]]:
+    raw_open = open_midi_arg or obj.get('open_midi')
+    tuning = (tuning_arg or obj.get('tuning', 'EADG')).upper()
+    if raw_open:
+        if isinstance(raw_open, str):
+            opens = [int(x.strip()) for x in raw_open.split(',') if x.strip()]
+        elif isinstance(raw_open, list):
+            opens = [int(x) for x in raw_open]
+        else:
+            raise ValueError('open_midi must be a list of MIDI integers (string 1 highest to string N lowest)')
+        if not 4 <= len(opens) <= 7 or any(not 12 <= v <= 72 for v in opens):
+            raise ValueError(f'Invalid custom open_midi: {opens}')
+        return tuning, opens
+    if tuning not in TUNINGS:
+        raise ValueError(f'Unknown tuning {tuning}; choose from {sorted(TUNINGS)} or set open_midi')
+    return tuning, list(TUNINGS[tuning])
+
+
+def min_pitch_hz_for_opens(opens: list[int] | None) -> float:
+    """Return a safe pYIN fmin (Hz) covering the lowest open string with ~1.5 semitones of detune margin."""
+    if not opens:
+        return 29.0
+    low_midi = min(opens)
+    if low_midi >= 23:
+        return 29.0
+    return round(max(18.0, 440.0 * (2.0 ** ((low_midi - 1.5 - 69.0) / 12.0))), 2)
+
 
 def ticks(n) -> int:
     q = Fraction(str(n)).limit_denominator(960) * D
@@ -39,10 +81,66 @@ def load_tempo_map_overrides(map_path: Path | None) -> dict:
     """Load an optional JSON file containing tempo_changes, meter_changes, key_changes, anchors, pickup_beats."""
     if not map_path:
         return {}
-    data = json.loads(map_path.read_text())
+    data = json.loads(map_path.read_text(encoding='utf-8'))
     if not isinstance(data, dict):
         raise ValueError(f'Tempo map must be a JSON object: {map_path}')
     return data
+
+
+def validate_beat_groups(groups, sig: list[int]) -> list[int] | None:
+    if groups is None:
+        return None
+    if (
+        not isinstance(groups, list)
+        or not groups
+        or any(type(x) is not int or x < 1 for x in groups)
+        or sum(groups) != sig[0]
+    ):
+        raise ValueError(f'beat_groups {groups!r} must be positive integers summing to numerator {sig[0]}')
+    return list(groups)
+
+
+def bar_beat_schedule(bar: dict) -> tuple[list[float], list[float]]:
+    """Return (beat_times, sub_times) in seconds for a bar, respecting beat_groups and compound/odd meters."""
+    bs, be = bar['start_sec'], bar['end_sec']
+    bar_dur = max(1e-6, be - bs)
+    sig = bar['sig']
+    groups = bar.get('beat_groups')
+    beat_times: list[float] = []
+    sub_times: list[float] = []
+
+    if groups:
+        total_units = sum(groups)
+        unit_sec = bar_dur / max(1, total_units)
+        acc = 0
+        for g in groups:
+            bt = bs + acc * unit_sec
+            beat_times.append(bt)
+            for u in range(1, g):
+                sub_times.append(bs + (acc + u) * unit_sec)
+            acc += g
+        return beat_times, sub_times
+
+    if sig[1] == 8 and sig[0] >= 6 and sig[0] % 3 == 0:
+        n_beats = sig[0] // 3
+        step_sec = bar_dur / max(1, n_beats)
+        sub_div = 3
+    elif sig[1] == 8 and sig[0] % 2 == 1:
+        # Odd 8th-note meters (3/8, 5/8, 7/8, ...): click true 8th-note units unless beat_groups is supplied
+        n_beats = sig[0]
+        step_sec = bar_dur / max(1, n_beats)
+        sub_div = 2
+    else:
+        n_beats = max(1, int(round(bar['quarters'])))
+        step_sec = bar_dur / n_beats
+        sub_div = 4
+
+    for bi in range(n_beats):
+        bt = bs + bi * step_sec
+        beat_times.append(bt)
+        for si in range(1, sub_div):
+            sub_times.append(bt + si * (step_sec / sub_div))
+    return beat_times, sub_times
 
 
 def normalize_changes(obj: dict) -> tuple[dict[int, list[int]], dict[int, float], dict[int, int], dict[int, float]]:
@@ -52,7 +150,7 @@ def normalize_changes(obj: dict) -> tuple[dict[int, list[int]], dict[int, float]
     bpm0 = float(obj.get('bpm', 0))
     if not 20 <= bpm0 <= 400:
         raise ValueError(f'Invalid base BPM: {bpm0}; expected 20-400')
-    key0 = validate_key_fifths(int(obj.get('key_fifths', 0)))
+    key0 = validate_key_fifths(obj.get('key_fifths', 0))
 
     meters: dict[int, list[int]] = {1: [int(sig0[0]), int(sig0[1])]}
     tempos: dict[int, float] = {1: bpm0}
@@ -83,7 +181,7 @@ def normalize_changes(obj: dict) -> tuple[dict[int, list[int]], dict[int, float]
         m = int(c['measure'])
         if m < 1:
             raise ValueError(f'key_changes measure must be >= 1, got {m}')
-        keys[m] = validate_key_fifths(int(c['key_fifths']))
+        keys[m] = validate_key_fifths(c['key_fifths'])
 
     for c in obj.get('anchors', []):
         m = int(c['measure'])
@@ -136,6 +234,13 @@ def build_timeline(
     if max_m > 10000:
         raise ValueError('Too many measures (> 10000)')
 
+    beat_groups_map: dict[int, list[int] | None] = {
+        1: validate_beat_groups(obj.get('beat_groups'), meters[1])
+    }
+    for c in obj.get('meter_changes', []):
+        m = int(c['measure'])
+        beat_groups_map[m] = validate_beat_groups(c.get('beat_groups'), meters[m])
+
     bars: list[dict] = []
     cur_tick = 0
     if pickup_ticks > 0:
@@ -145,6 +250,7 @@ def build_timeline(
                 'start_tick': 0,
                 'end_tick': pickup_ticks,
                 'sig': list(sig0),
+                'beat_groups': beat_groups_map[1],
                 'bpm': tempos[1],
                 'effective_bpm': tempos[1],
                 'key_fifths': keys[1],
@@ -155,10 +261,13 @@ def build_timeline(
         cur_tick = pickup_ticks
 
     cur_sig = meters[1]
+    cur_bg = beat_groups_map[1]
     cur_bpm = tempos[1]
     cur_key = keys[1]
     for m in range(1, max_m + 1):
-        cur_sig = meters.get(m, cur_sig)
+        if m in meters:
+            cur_sig = meters[m]
+            cur_bg = beat_groups_map.get(m)
         cur_bpm = tempos.get(m, cur_bpm)
         cur_key = keys.get(m, cur_key)
         bar_ticks = validate_meter(cur_sig)
@@ -168,6 +277,7 @@ def build_timeline(
                 'start_tick': cur_tick,
                 'end_tick': cur_tick + bar_ticks,
                 'sig': list(cur_sig),
+                'beat_groups': list(cur_bg) if cur_bg else None,
                 'bpm': cur_bpm,
                 'effective_bpm': cur_bpm,
                 'key_fifths': cur_key,
@@ -176,6 +286,41 @@ def build_timeline(
             }
         )
         cur_tick += bar_ticks
+
+    # Ensure timeline extends past any event whose duration crosses the last measure boundary
+    if events:
+        m_to_bar = {b['measure']: b for b in bars}
+        max_ev_end_tick = 0
+        for e in events:
+            em = int(e['measure'])
+            if em in m_to_bar and 'beat' in e and 'duration' in e:
+                st_tk = m_to_bar[em]['start_tick'] + ticks(Fraction(str(e['beat'])) - 1)
+                en_tk = st_tk + ticks(e['duration'])
+                if en_tk > max_ev_end_tick:
+                    max_ev_end_tick = en_tk
+        while bars[-1]['end_tick'] < max_ev_end_tick and len(bars) < 10000:
+            next_m = bars[-1]['measure'] + 1
+            if next_m in meters:
+                cur_sig = meters[next_m]
+                cur_bg = beat_groups_map.get(next_m)
+            cur_bpm = tempos.get(next_m, cur_bpm)
+            cur_key = keys.get(next_m, cur_key)
+            bar_ticks = validate_meter(cur_sig)
+            bars.append(
+                {
+                    'measure': next_m,
+                    'start_tick': cur_tick,
+                    'end_tick': cur_tick + bar_ticks,
+                    'sig': list(cur_sig),
+                    'beat_groups': list(cur_bg) if cur_bg else None,
+                    'bpm': cur_bpm,
+                    'effective_bpm': cur_bpm,
+                    'key_fifths': cur_key,
+                    'anchored': next_m in anchors,
+                    'quarters': bar_ticks / D,
+                }
+            )
+            cur_tick += bar_ticks
 
     # Assign start_sec / end_sec using nominal durations, re-anchored exactly at each anchor barline.
     m1_idx = next(i for i, b in enumerate(bars) if b['measure'] == 1)
@@ -238,6 +383,7 @@ def build_timeline(
                     'start_sec': t0,
                     'end_sec': t0 + dur_bar,
                     'sig': list(last_sig),
+                    'beat_groups': list(bars[-1]['beat_groups']) if bars[-1].get('beat_groups') else None,
                     'bpm': last_bpm,
                     'effective_bpm': round(last_bpm, 4),
                     'key_fifths': last_key,

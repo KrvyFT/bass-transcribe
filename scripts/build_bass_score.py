@@ -1,24 +1,15 @@
 #!/usr/bin/env python3
 """Validate bass events (monophonic + double-stop chords), write standard MusicXML+TAB and sounding MIDI."""
-import argparse, json, math, os, shutil, struct, subprocess, sys, tempfile, zipfile
+import argparse, json, math, os, struct, sys, tempfile
 from fractions import Fraction
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-D = 960
-TUNINGS = {
-    'EADG': [43, 38, 33, 28],
-    'DADG': [43, 38, 33, 26],
-    'DROP_D': [43, 38, 33, 26],
-    'EB': [42, 37, 32, 27],
-    'HALF_STEP_DOWN': [42, 37, 32, 27],
-    'DGCF': [41, 36, 31, 26],
-    'D_STANDARD': [41, 36, 31, 26],
-    'BEADG': [43, 38, 33, 28, 23],
-    'AEADG': [43, 38, 33, 28, 21],
-    'DROP_A': [43, 38, 33, 28, 21],
-    'BEADGC': [48, 43, 38, 33, 28, 23],
-}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timeline as tl  # noqa: E402
+
+D = tl.D
+TUNINGS = tl.TUNINGS
 FLAT_TUNINGS = {'EB', 'HALF_STEP_DOWN', 'DGCF', 'D_STANDARD'}
 
 CONNECTED_TECH = {'slide_up', 'slide_down', 'hammer', 'pull'}
@@ -115,10 +106,7 @@ def spell_midi(midi_val: int, key_table: dict[int, tuple[str, int]], spell_overr
 
 
 def ticks(n) -> int:
-    q = Fraction(str(n)).limit_denominator(960) * D
-    if q.denominator != 1:
-        raise ValueError(f'Unsupported rhythmic precision: {n}; use standard fractions or triplets.')
-    return int(q)
+    return tl.ticks(n)
 
 
 def child(parent, tag, value=None, **attrs):
@@ -137,14 +125,7 @@ def emit_pitch(parent, midi_val: int, key_table: dict[int, tuple[str, int]], pre
 
 
 def metric(sig) -> int:
-    if (
-        not isinstance(sig, list)
-        or len(sig) != 2
-        or any(type(x) is not int or x < 1 for x in sig)
-        or sig[1] not in (1, 2, 4, 8, 16, 32)
-    ):
-        raise ValueError(f'Unsupported time signature {sig}')
-    return ticks(Fraction(sig[0] * 4, sig[1]))
+    return tl.validate_meter(sig)
 
 
 def parse_open_midi(raw) -> list[int]:
@@ -160,7 +141,7 @@ def parse_open_midi(raw) -> list[int]:
 
 
 def load(path: Path, args):
-    obj = json.loads(path.read_text())
+    obj = json.loads(path.read_text(encoding='utf-8'))
     if isinstance(obj, list):
         obj = {'events': obj}
     events = obj.get('events')
@@ -187,100 +168,40 @@ def load(path: Path, args):
 
     # Auto-fill missing string/fret or apply --auto-finger via Viterbi ergonomic optimizer
     need_auto = getattr(args, 'auto_finger', False) or any('string' not in e or 'fret' not in e for e in events)
-    ergo_diffs = []
-    if events:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if events and need_auto:
         from optimize_fingering import optimize_events
-        probe = dict(obj, time_signature=sig, tuning=tuning, open_midi=opens)
+        probe = dict(obj, bpm=bpm, time_signature=sig, tuning=tuning, open_midi=opens)
         if getattr(args, 'pickup_beats', None) is not None:
             probe['pickup_beats'] = args.pickup_beats
-        if need_auto:
-            # Validate any explicitly provided string/fret before overwriting only when missing, unless --auto-finger
-            if not getattr(args, 'auto_finger', False):
-                for e in events:
-                    if 'string' in e and 'fret' in e:
-                        e.setdefault('lock_fingering', True)
-            opt_obj, ergo_diffs = optimize_events(probe)
-            events = opt_obj['events']
-            obj['events'] = events
-        else:
-            # First let strict physical validation below catch impossible frets; store probe for post-validation lint
-            pass
+        if not getattr(args, 'auto_finger', False):
+            for e in events:
+                if 'string' in e and 'fret' in e:
+                    e.setdefault('lock_fingering', True)
+        opt_obj, _ = optimize_events(probe)
+        events = opt_obj['events']
+        obj['events'] = events
 
     pickup_beats_raw = args.pickup_beats if args.pickup_beats is not None else obj.get('pickup_beats', 0)
-    pickup_ticks = ticks(pickup_beats_raw) if pickup_beats_raw else 0
-    if pickup_ticks < 0 or pickup_ticks >= metric(sig):
-        raise ValueError('pickup_beats must be >= 0 and shorter than one full bar')
-
-    meters = {1: sig}
-    tempos = {1: bpm}
-    for c in obj.get('meter_changes', []):
-        m = int(c['measure'])
-        v = c['time_signature']
-        metric(v)
-        if m < 1:
-            raise ValueError('meter change measure must be >= 1')
-        meters[m] = v
-    for c in obj.get('tempo_changes', []):
-        m = int(c['measure'])
-        v = float(c['bpm'])
-        if m < 1 or not 20 <= v <= 400:
-            raise ValueError('invalid tempo change')
-        tempos[m] = v
-
-    keys = {1: int(obj.get('key_fifths', 0))}
-    for c in obj.get('key_changes', []):
-        m = int(c['measure'])
-        kf = int(c['key_fifths'])
-        if m < 1 or not -7 <= kf <= 7:
-            raise ValueError(f'invalid key change: {c}')
-        keys[m] = kf
-
     sections = {}
     for s in obj.get('sections', []):
         sections[int(s['measure'])] = str(s['label'])
 
-    max_measure = max(
-        [1, int(obj.get('measure_count', 0)), *meters, *tempos, *keys, *sections]
-        + [int(e['measure']) for e in events if int(e['measure']) >= 1]
+    timeline_obj = dict(
+        obj,
+        bpm=bpm,
+        time_signature=sig,
+        pickup_beats=pickup_beats_raw,
+        events=events,
     )
-    if max_measure > 10000:
-        raise ValueError('too many measures')
+    _, tempos, _, _ = tl.normalize_changes(timeline_obj)
+    bars = tl.build_timeline(timeline_obj)
+    if bars and bars[0]['measure'] == 0 and 1 in tempos:
+        tempos[0] = tempos[1]
 
-    # Build measure timeline: measure_nums[idx] maps to [starts[idx], starts[idx+1]]
-    starts = [0]
-    sigs = []
-    bar_keys = []
-    measure_nums = []
-    if pickup_ticks > 0:
-        measure_nums.append(0)
-        sigs.append(sig)
-        bar_keys.append(keys[1])
-        starts.append(pickup_ticks)
-        if 1 in tempos:
-            tempos[0] = tempos[1]
-
-    cur_sig = sig
-    cur_key = keys[1]
-    for m_num in range(1, max_measure + 1):
-        cur_sig = meters.get(m_num, cur_sig)
-        cur_key = keys.get(m_num, cur_key)
-        measure_nums.append(m_num)
-        sigs.append(cur_sig)
-        bar_keys.append(cur_key)
-        starts.append(starts[-1] + metric(cur_sig))
-
-    def ensure_until(target_tick: int):
-        nonlocal cur_sig, cur_key
-        while starts[-1] < target_tick:
-            next_m = (measure_nums[-1] + 1) if measure_nums else 1
-            cur_sig = meters.get(next_m, cur_sig)
-            cur_key = keys.get(next_m, cur_key)
-            measure_nums.append(next_m)
-            sigs.append(cur_sig)
-            bar_keys.append(cur_key)
-            starts.append(starts[-1] + metric(cur_sig))
-
+    starts = [b['start_tick'] for b in bars] + [bars[-1]['end_tick']]
+    sigs = [b['sig'] for b in bars]
+    bar_keys = [b['key_fifths'] for b in bars]
+    measure_nums = [b['measure'] for b in bars]
     m_to_idx = {m_num: idx for idx, m_num in enumerate(measure_nums)}
 
     parsed = []
@@ -308,7 +229,7 @@ def load(path: Path, args):
             raise ValueError(f'Event {i}: invalid beat/duration in measure {m}: {e}')
         parsed.append(dict(e, start=starts[idx] + b, end=starts[idx] + b + length, tech=tech))
 
-    # Sort by start, then midi ascending (matches MuseScore internal <Chord>/<Note> pitch order)
+    # Sort by start, then midi ascending (standard chord pitch ordering)
     parsed.sort(key=lambda x: (x['start'], x['midi'], -x['string']))
 
     # Group simultaneous chord/double-stop notes vs sequential events
@@ -332,6 +253,18 @@ def load(path: Path, args):
                 )
             groups.append({'start': e['start'], 'end': e['end'], 'notes': [e]})
 
+    # Validate physical playability of simultaneous chords (<= 4-fret hand span on fretted notes)
+    for g in groups:
+        if len(g['notes']) > 1:
+            fretted = [n['fret'] for n in g['notes'] if n['fret'] > 0]
+            if fretted and (max(fretted) - min(fretted) > 4):
+                n0 = g['notes'][0]
+                raise ValueError(
+                    f'Simultaneous chord at measure {n0["measure"]} beat {n0["beat"]} spans '
+                    f'{max(fretted) - min(fretted)} frets ({min(fretted)}..{max(fretted)}); '
+                    'playable hand span must be <= 4 frets'
+                )
+
     # Validate connected string transitions (slide_up, slide_down, hammer, pull)
     prev_g = None
     for g in groups:
@@ -351,8 +284,6 @@ def load(path: Path, args):
                 prev_same_str['transition_start'] = e['tech']
         prev_g = g
 
-    end_tick = max([0] + [g['end'] for g in groups])
-    ensure_until(end_tick)
     return obj, opens, tuning, starts, sigs, bar_keys, measure_nums, tempos, sections, groups
 
 
@@ -564,7 +495,16 @@ def emit_note_xml(bar, item: dict, staff: int, key_table: dict[int, tuple[str, i
         if note_obj['transition_start'] in ('slide_up', 'slide_down'):
             child(n, 'slide', type='start', number='1')
     if tech == 'vibrato':
-        child(child(n, 'ornaments'), 'wavy-line', type='start' if first else 'continue', number='1')
+        orn = child(n, 'ornaments')
+        if first and last:
+            child(orn, 'wavy-line', type='start', number='1')
+            child(orn, 'wavy-line', type='stop', number='1')
+        elif first:
+            child(orn, 'wavy-line', type='start', number='1')
+        elif last:
+            child(orn, 'wavy-line', type='stop', number='1')
+        else:
+            child(orn, 'wavy-line', type='continue', number='1')
 
     t = child(n, 'technical')
     if staff == 2:
@@ -719,7 +659,10 @@ def midi(starts, sigs, bar_keys, measure_nums, tempos, groups, out: Path):
     # Program 33 (0-indexed) = GM Electric Bass (finger), set RPN pitch bend sensitivity = +/- 2 semitones
     timeline = [
         (0, 0, b'\xC0\x21'),
-        (0, 0, b'\xB0\x65\x00\xB0\x64\x00\xB0\x06\x02\xB0\x26\x00'),
+        (0, 0, b'\xB0\x65\x00'),
+        (0, 0, b'\xB0\x64\x00'),
+        (0, 0, b'\xB0\x06\x02'),
+        (0, 0, b'\xB0\x26\x00'),
         (0, 0, pitch_bend_msg(0.0)),
     ]
     for i, sig in enumerate(sigs):
@@ -755,7 +698,7 @@ def midi(starts, sigs, bar_keys, measure_nums, tempos, groups, out: Path):
             for step in range(1, 5):
                 t_b = ramp_start + (ramp_len * step) // 4
                 timeline.append((t_b, 2, pitch_bend_msg(target * (step / 4.0))))
-            timeline.append((g['end'], 0, pitch_bend_msg(0.0)))
+            timeline.append((g['end'], 2, pitch_bend_msg(0.0)))
 
         for e in g['notes']:
             k = e['midi']
@@ -783,115 +726,9 @@ def midi(starts, sigs, bar_keys, measure_nums, tempos, groups, out: Path):
     out.write_bytes(b'MThd' + struct.pack('>IHHH', 6, 0, 1, D) + b'MTrk' + struct.pack('>I', len(track)) + track)
 
 
-def native_tab_plan(xml: Path):
-    """Get the exact requested sounding notes / string / fret from staff 2."""
-    root = ET.parse(xml)
-    plan = []
-    for note in root.findall('.//note'):
-        if note.findtext('staff') != '2' or note.find('pitch') is None:
-            continue
-        p = note.find('pitch')
-        sounding = (
-            (int(p.findtext('octave')) + 1) * 12
-            + NATURAL_PC[p.findtext('step')]
-            + int(p.findtext('alter', '0'))
-            - 12
-        )
-        plan.append(
-            (
-                sounding,
-                int(note.findtext('notations/technical/string')) - 1,
-                int(note.findtext('notations/technical/fret')),
-            )
-        )
-    return len(root.findall('.//staff-details[@number="2"]/staff-tuning')), plan
-
-
-def fix_native_tab(native: Path, xml: Path):
-    """MuseScore can recalculate imported TAB fingerings before octave transposition.
-    Restore validated fret/string assignments after verifying note count and actual pitches.
-    """
-    line_count, plan = native_tab_plan(xml)
-    tree = ET.parse(native)
-    root = tree.getroot()
-    score = root.find('Score')
-    staffs = score.findall('Staff')
-    if len(staffs) != 2:
-        raise ValueError('MuseScore import did not produce two staves')
-    tab_type = score.find('Part/Staff[2]/StaffType')
-    if tab_type is None or tab_type.get('group') != 'tablature':
-        raise ValueError('Missing native tablature staff')
-    if tab_type.find('lines') is None:
-        child(tab_type, 'lines', line_count)
-    else:
-        tab_type.find('lines').text = str(line_count)
-    notes = staffs[1].findall('.//Note')
-    if len(notes) != len(plan):
-        raise ValueError(f'MuseScore TAB note count ({len(notes)}) differs from MusicXML ({len(plan)})')
-    for note, (pitch_midi, string, fret) in zip(notes, plan):
-        if int(note.findtext('pitch')) != pitch_midi:
-            raise ValueError('MuseScore octave/pitch differs from score')
-        for tag, value in (('string', string), ('fret', fret)):
-            el = note.find(tag)
-            if el is None:
-                child(note, tag, value)
-            else:
-                el.text = str(value)
-    tree.write(native, encoding='utf-8', xml_declaration=True)
-
-
-def verify_native_tab(mscz: Path, xml: Path):
-    line_count, plan = native_tab_plan(xml)
-    with zipfile.ZipFile(mscz) as z:
-        root = ET.fromstring(z.read(next(n for n in z.namelist() if n.endswith('.mscx'))))
-    score = root.find('Score')
-    typ = score.find('Part/Staff[2]/StaffType')
-    lines = int(typ.findtext('lines', '5'))
-    actual = [
-        (int(n.findtext('pitch')), int(n.findtext('string', '-1')), int(n.findtext('fret', '-1')))
-        for n in score.findall('Staff')[1].findall('.//Note')
-    ]
-    if lines != line_count or actual != plan:
-        raise ValueError(f'Native TAB verification failed: expected {line_count} strings / {plan[:5]}, got {lines} / {actual[:5]}')
-
-
-def render(out: Path):
-    tool = next((shutil.which(s) for s in ('mscore', 'musescore4', 'musescore3', 'musescore') if shutil.which(s)), None)
-    if not tool:
-        print('MuseScore not found: only MusicXML/MIDI generated.', file=sys.stderr)
-        return
-    env = dict(os.environ, APPIMAGE_EXTRACT_AND_RUN='1')
-    if not env.get('DISPLAY') and not env.get('WAYLAND_DISPLAY'):
-        env['QT_QPA_PLATFORM'] = 'offscreen'
-
-    def export(src: Path, dest: Path):
-        p = subprocess.run([tool, '-o', str(dest), str(src)], env=env, capture_output=True, text=True, timeout=180)
-        if p.returncode or not dest.exists() or not dest.stat().st_size:
-            raise RuntimeError((p.stderr or p.stdout)[-1000:])
-
-    try:
-        xml = out.with_suffix('.musicxml')
-        mscz = out.with_suffix('.mscz')
-        pdf = out.with_suffix('.pdf')
-        with tempfile.TemporaryDirectory(prefix='bass-score-render-') as tmp:
-            tmp_p = Path(tmp)
-            native = tmp_p / 'score.mscx'
-            corrected = tmp_p / 'score.mscz'
-            export(xml, native)
-            fix_native_tab(native, xml)
-            export(native, corrected)
-            verify_native_tab(corrected, xml)
-            shutil.copy2(corrected, mscz)
-            print(mscz)
-            preview = tmp_p / 'score.pdf'
-            export(mscz, preview)
-            shutil.copy2(preview, pdf)
-            print(pdf)
-    except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError, ET.ParseError) as e:
-        print(f'Could not validate/export MuseScore files: {e}', file=sys.stderr)
-
-
 def main():
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('events', type=Path)
     p.add_argument('--out', type=Path, required=True)
@@ -901,21 +738,11 @@ def main():
     p.add_argument('--open-midi', help='Custom open-string MIDI pitches (1st/highest string to Nth/lowest), e.g. 43,38,33,26')
     p.add_argument('--pickup-beats', type=float, help='Optional pickup bar duration in quarter-note beats')
     p.add_argument('--auto-finger', action='store_true', help='Recompute optimal ergonomic 4-fret hand-box fingerings')
-    p.add_argument('--render', action='store_true')
     args = p.parse_args()
     try:
         obj, opens, tuning, starts, sigs, bar_keys, measure_nums, tempos, sections, groups = load(args.events, args)
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        xml = args.out.with_suffix('.musicxml')
-        mid = args.out.with_suffix('.mid')
-        musicxml(obj, opens, tuning, starts, sigs, bar_keys, measure_nums, tempos, sections, groups, xml)
-        midi(starts, sigs, bar_keys, measure_nums, tempos, groups, mid)
-        note_count = sum(len(g['notes']) for g in groups)
-        print(xml)
-        print(mid)
-        print(f'Validated {note_count} notes ({len(groups)} attacks), {len(sigs)} measures, tuning {tuning} {opens}')
+        diffs = []
         if obj.get('events') and not args.auto_finger:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
             from optimize_fingering import optimize_events
             probe = dict(obj, tuning=tuning, open_midi=opens)
             if args.meter:
@@ -923,16 +750,30 @@ def main():
             if args.pickup_beats is not None:
                 probe['pickup_beats'] = args.pickup_beats
             _, diffs = optimize_events(probe)
-            if diffs:
-                print(f'Ergonomic fingering lint: {len(diffs)} note(s) differ from optimal hand-box path (use optimize_fingering.py to inspect/apply):')
-                for d in diffs[:8]:
-                    print(
-                        f'  M{d["measure"]} beat {d["beat"]} (MIDI {d["midi"]}): '
-                        f'{d["current"]["string"]}弦{d["current"]["fret"]}品 -> '
-                        f'{d["recommended"]["string"]}弦{d["recommended"]["fret"]}品 ({d["reason"]})'
-                    )
-        if args.render:
-            render(args.out)
+
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        xml = args.out.with_suffix('.musicxml')
+        mid = args.out.with_suffix('.mid')
+        with tempfile.TemporaryDirectory(prefix='.bass-score-stage-', dir=str(args.out.parent)) as stage_dir:
+            stage_p = Path(stage_dir)
+            stage_xml = stage_p / xml.name
+            stage_mid = stage_p / mid.name
+            musicxml(obj, opens, tuning, starts, sigs, bar_keys, measure_nums, tempos, sections, groups, stage_xml)
+            midi(starts, sigs, bar_keys, measure_nums, tempos, groups, stage_mid)
+            os.replace(stage_xml, xml)
+            os.replace(stage_mid, mid)
+        note_count = sum(len(g['notes']) for g in groups)
+        print(xml)
+        print(mid)
+        print(f'Validated {note_count} notes ({len(groups)} attacks), {len(sigs)} measures, tuning {tuning} {opens}')
+        if diffs:
+            print(f'Ergonomic fingering lint: {len(diffs)} note(s) differ from optimal hand-box path (use optimize_fingering.py to inspect/apply):')
+            for d in diffs[:8]:
+                print(
+                    f'  M{d["measure"]} beat {d["beat"]} (MIDI {d["midi"]}): '
+                    f'{d["current"]["string"]}弦{d["current"]["fret"]}品 -> '
+                    f'{d["recommended"]["string"]}弦{d["recommended"]["fret"]}品 ({d["reason"]})'
+                )
     except (ValueError, KeyError, TypeError, OverflowError) as e:
         p.error(str(e))
 

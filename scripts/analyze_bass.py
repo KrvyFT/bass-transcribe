@@ -1,29 +1,12 @@
 #!/usr/bin/env python3
 """Create a multi-tempo / multi-meter / multi-key candidate time grid, rest-aware pitch hints,
 octave warnings, and sliding-window tempo-change candidates."""
-import argparse, json, math, os, sys
+import argparse, json, sys
 from pathlib import Path
 
-
-def _ensure_audio_venv() -> None:
-    try:
-        import librosa, numpy, soundfile  # noqa: F401
-        return
-    except ImportError:
-        pass
-    if os.environ.get('_BASS_VENV_REEXEC') == '1':
-        return
-    for cand in (
-        os.environ.get('BASS_TRANSCRIBE_PYTHON'),
-        str(Path.home() / 'Projects/UVR6/.venv/bin/python'),
-    ):
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-            if Path(cand).resolve() != Path(sys.executable).resolve():
-                os.execve(cand, [cand, *sys.argv], dict(os.environ, _BASS_VENV_REEXEC='1'))
-
-
-_ensure_audio_venv()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootstrap as bs  # noqa: E402
+bs.maybe_reexec_in_cache_venv(('numpy', 'librosa', 'soundfile'))
 import timeline as tl  # noqa: E402
 
 
@@ -50,7 +33,8 @@ def detect_tempo_segments(onset_env, sr: int, hop: int, dur: float, window_sec: 
         if len(env_seg) < 16 or float(np.max(env_seg)) < 1e-6:
             t += step_sec
             continue
-        est = librosa.beat.tempo(onset_envelope=env_seg, sr=sr, hop_length=hop)
+        tempo_fn = getattr(librosa.feature, 'tempo', None) or librosa.beat.tempo
+        est = tempo_fn(onset_envelope=env_seg, sr=sr, hop_length=hop)
         bpm_w = float(np.asarray(est).reshape(-1)[0])
         windows.append({'start': round(t, 2), 'end': round(t_end, 2), 'bpm_est': round(bpm_w, 2)})
         t += step_sec
@@ -79,9 +63,6 @@ def detect_tempo_segments(onset_env, sr: int, hop: int, dur: float, window_sec: 
             segments.append({'start': cur['start'], 'end': cur['end'], 'bpm_est': round(sum(cur['bpms']) / len(cur['bpms']), 1)})
             cur = dict(w, bpms=[w['bpm_est']])
     segments.append({'start': cur['start'], 'end': cur['end'], 'bpm_est': round(sum(cur['bpms']) / len(cur['bpms']), 1)})
-    # Also mark has_change if raw BPM jumps across segments even by ~2x
-    if len(segments) >= 2:
-        has_change = True
     return segments, has_change
 
 
@@ -95,13 +76,16 @@ def main() -> None:
     p.add_argument('--key-fifths', type=int, help='Verified base key signature (-7..+7, e.g. 5 for B major, -3 for Eb major)')
     p.add_argument('--downbeat', type=float, help='Verified first full-bar downbeat in seconds; pickups remain before it')
     p.add_argument('--pickup-beats', type=float, help='Optional pickup length in quarter-note beats before --downbeat')
+    p.add_argument('--tuning', help='Optional tuning preset (e.g. EADG, BEADG, AEADG) to set low-frequency pitch floor')
+    p.add_argument('--open-midi', help='Optional custom open-string MIDI pitches (e.g. 43,38,33,28,21)')
     p.add_argument('--tempo-map', type=Path, help='Optional JSON with tempo_changes, meter_changes, key_changes, anchors, pickup_beats')
     a = p.parse_args()
 
     try:
         import librosa, numpy as np
     except ImportError:
-        p.error('Install numpy, librosa, soundfile in a Python venv or set BASS_TRANSCRIBE_PYTHON.')
+        boot = Path(__file__).resolve().parent / 'bootstrap.py'
+        p.error(f'Missing audio dependencies in the current Python environment. Run once: python3 "{boot}" --ensure')
 
     tmap = tl.load_tempo_map_overrides(a.tempo_map)
 
@@ -158,10 +142,12 @@ def main() -> None:
     meter_changes = list(tmap.get('meter_changes', []))
     key_changes = list(tmap.get('key_changes', []))
     anchors = list(tmap.get('anchors', []))
+    beat_groups = tmap.get('beat_groups')
 
     timeline_obj = {
         'bpm': bpm,
         'time_signature': meter,
+        'beat_groups': beat_groups,
         'key_fifths': key_fifths,
         'first_downbeat': anchor,
         'pickup_beats': pickup_beats,
@@ -174,17 +160,15 @@ def main() -> None:
     downbeats = [round(b['start_sec'], 6) for b in bars if b['measure'] >= 1]
     sync_points = tl.compute_sync_points(bars, sample_rate=44100)
 
-    # Estimate tempo drift between bar timeline and detected beat_times (when single-tempo)
+    # Estimate tempo drift between bar timeline and detected beat_times (using shared bar_beat_schedule)
     drift_ms = 0.0
     if len(beat_times) >= 8:
         beat_grid = []
         for b in bars:
             if b['measure'] < 1:
                 continue
-            n_q = max(1, int(round(b['quarters'])))
-            step = (b['end_sec'] - b['start_sec']) / n_q
-            for qi in range(n_q):
-                beat_grid.append(b['start_sec'] + qi * step)
+            b_beats, _ = tl.bar_beat_schedule(b)
+            beat_grid.extend(b_beats)
         bg = np.asarray(beat_grid)
         diffs = [float(np.min(np.abs(bg - bt))) * 1000.0 for bt in beat_times if bt >= anchor - 0.1]
         if diffs:
@@ -194,6 +178,9 @@ def main() -> None:
     bass_env = librosa.onset.onset_strength(y=y_hi, sr=sr_hi, hop_length=hop_hi)
     onset_frames = librosa.onset.onset_detect(onset_envelope=bass_env, sr=sr_hi, hop_length=hop_hi, backtrack=True)
     onsets = librosa.frames_to_time(onset_frames, sr=sr_hi, hop_length=hop_hi)
+
+    _, opens = tl.resolve_opens(tmap, a.tuning, a.open_midi)
+    pyin_fmin = tl.min_pitch_hz_for_opens(opens)
 
     # Pitch & harmonic octave analysis at 11.025kHz
     sr = 11025
@@ -208,7 +195,7 @@ def main() -> None:
         lo = max(0, start - pad)
         hi = min(len(y), stop + pad)
         f0, _, prob = librosa.pyin(
-            y[lo:hi], fmin=29.0, fmax=440.0, sr=sr, frame_length=frame, hop_length=hop, fill_na=np.nan
+            y[lo:hi], fmin=pyin_fmin, fmax=440.0, sr=sr, frame_length=frame, hop_length=hop, fill_na=np.nan
         )
         t_arr = lo / sr + librosa.frames_to_time(np.arange(len(f0)), sr=sr, hop_length=hop)
         keep = (t_arr >= start / sr) & (t_arr < stop / sr)
@@ -223,19 +210,34 @@ def main() -> None:
     rms = librosa.feature.rms(y=y, frame_length=512, hop_length=hop, center=True)[0]
     n_frames = min(len(times), len(rms))
     times, hzs, probs, rms = times[:n_frames], hzs[:n_frames], probs[:n_frames], rms[:n_frames]
-    rms_db = librosa.amplitude_to_db(np.maximum(rms, 1e-10), ref=float(np.max(rms)))
+    rms_db = librosa.amplitude_to_db(np.maximum(rms, 1e-10), ref=float(np.max(rms)) if np.max(rms) > 0 else 1.0)
     p98_db = float(np.percentile(rms_db, 98))
     p10_db = float(np.percentile(rms_db, 10))
-    silence_db = max(p10_db + 4.5, p98_db - 38.0)
+    dynamic_range = p98_db - p10_db
+    if dynamic_range < 10.0:
+        # Continuous / compressed bass without a true 10% silence floor: never gate above active notes
+        silence_db = p98_db - 30.0
+    else:
+        silence_db = min(p98_db - 12.0, max(p10_db + 4.5, p98_db - 38.0))
 
     spec_mag = np.abs(librosa.stft(y, n_fft=frame, hop_length=hop, center=True))[:, :n_frames]
     fft_freqs = librosa.fft_frequencies(sr=sr, n_fft=frame)
+    spec_hi = np.abs(librosa.stft(y_hi, n_fft=1024, hop_length=hop_hi, center=True))
+    freqs_hi = librosa.fft_frequencies(sr=sr_hi, n_fft=1024)
+    times_hi = librosa.frames_to_time(np.arange(spec_hi.shape[1]), sr=sr_hi, hop_length=hop_hi)
+    mask_all_hi = (freqs_hi >= 40.0) & (freqs_hi <= 8000.0)
+    mask_hf_hi = (freqs_hi >= 1800.0) & (freqs_hi <= 8000.0)
+    mask_pop_hi = (freqs_hi >= 2600.0) & (freqs_hi <= 8000.0)
+    e_all_hi = np.sum(spec_hi[mask_all_hi, :] ** 2, axis=0) + 1e-12
+    hf_ratio_curve = np.sum(spec_hi[mask_hf_hi, :] ** 2, axis=0) / e_all_hi
+    pop_ratio_curve = np.sum(spec_hi[mask_pop_hi, :] ** 2, axis=0) / e_all_hi
+    env_times_hi = librosa.frames_to_time(np.arange(len(bass_env)), sr=sr_hi, hop_length=hop_hi)
     flatness = librosa.feature.spectral_flatness(y=y_hi, n_fft=1024, hop_length=hop_hi)[0]
     flat_times = librosa.frames_to_time(np.arange(len(flatness)), sr=sr_hi, hop_length=hop_hi)
 
     def sub_octave_ratio(seg_mask, f0_hz: float) -> float:
         sub_hz = f0_hz * 0.5
-        if sub_hz < 29.0:
+        if sub_hz < pyin_fmin:
             return 0.0
         b_f0 = int(np.argmin(np.abs(fft_freqs - f0_hz)))
         b_sub = int(np.argmin(np.abs(fft_freqs - sub_hz)))
@@ -282,6 +284,7 @@ def main() -> None:
             cand_midi = None
             cand_start = None
             cand_len = 0
+            is_split = False
             for k in range(s_i, e_i + 1):
                 if np.isfinite(hzs[k]) and probs[k] >= 0.25:
                     mk = int(round(float(librosa.hz_to_midi(hzs[k]))))
@@ -295,17 +298,18 @@ def main() -> None:
                             cand_start = k
                             cand_len = 1
                         if cand_len >= 4 and cand_start is not None and cand_start > cur_a + 2:
-                            refined_spans.append((cur_a, cand_start - 1))
+                            refined_spans.append((cur_a, cand_start - 1, is_split))
                             cur_a = cand_start
                             cur_midi = mk
                             cand_midi = None
                             cand_len = 0
+                            is_split = True
                     else:
                         cand_midi = None
                         cand_len = 0
-            refined_spans.append((cur_a, e_i))
+            refined_spans.append((cur_a, e_i, is_split))
 
-        for s_i, e_i in refined_spans:
+        for s_i, e_i, is_pitch_split in refined_spans:
             seg_peak = float(np.max(rms_db[s_i : e_i + 1]))
             tail_gate = max(silence_db, seg_peak - 24.0)
             while e_i > s_i and rms_db[e_i] < tail_gate:
@@ -344,6 +348,11 @@ def main() -> None:
             sub_ratio = sub_octave_ratio(steady_mask, h)
             bar_h, beat_h, eff_bpm = tl.map_time_to_bar_beat(seg_start, bars)
             dur_beats = (seg_end - seg_start) / (60.0 / eff_bpm)
+            atk_mask_hi = (times_hi >= seg_start - 0.012) & (times_hi <= min(seg_end, seg_start + 0.050))
+            atk_hf = float(np.max(hf_ratio_curve[atk_mask_hi])) if atk_mask_hi.any() else 0.0
+            atk_pop = float(np.max(pop_ratio_curve[atk_mask_hi])) if atk_mask_hi.any() else 0.0
+            env_mask_hi = (env_times_hi >= seg_start - 0.020) & (env_times_hi <= min(seg_end, seg_start + 0.035))
+            atk_onset = float(np.max(bass_env[env_mask_hi])) if env_mask_hi.any() else 0.0
             item = {
                 'start': round(seg_start, 5),
                 'end': round(seg_end, 5),
@@ -356,11 +365,59 @@ def main() -> None:
                 'beat_hint_raw': beat_h,
                 'beat_hint_16th': _quantize_16th(beat_h) if bar_h >= 0 else beat_h,
                 'duration_beats_16th': max(0.25, _quantize_16th(dur_beats)),
+                '_atk_hf': atk_hf,
+                '_atk_pop': atk_pop,
+                '_atk_onset': atk_onset,
+                '_is_pitch_split': is_pitch_split,
             }
-            if sub_ratio >= 0.35 and midi_round - 12 >= 23:
+            if sub_ratio >= 0.35 and midi_round - 12 >= min(opens):
                 item['sub_octave_ratio'] = sub_ratio
                 item['octave_warning'] = f'Strong sub-harmonic energy; listen to check MIDI {midi_round - 12} (-1 oct)'
             rough.append(item)
+
+    # Post-pass: classify Slap / Pop and Hammer-on / Pull-off technique candidates relative to track baseline
+    tech_counts: dict[str, int] = {}
+    if rough:
+        med_onset = max(1e-6, float(np.median([x['_atk_onset'] for x in rough])))
+        med_hf = float(np.median([x['_atk_hf'] for x in rough]))
+        for idx_n, cur in enumerate(rough):
+            atk_hf = cur.pop('_atk_hf')
+            atk_pop = cur.pop('_atk_pop')
+            atk_onset = cur.pop('_atk_onset')
+            is_psplit = cur.pop('_is_pitch_split')
+            onset_rel = atk_onset / med_onset
+
+            # 1. Hammer-on / Pull-off: legato pitch jump (1-5 semitones) with no/weak pluck onset
+            if idx_n > 0:
+                prv = rough[idx_n - 1]
+                gap = cur['start'] - prv['end']
+                dm = cur['midi_hint'] - prv['midi_hint']
+                if -5 <= dm <= 5 and dm != 0 and gap <= 0.045:
+                    if is_psplit:
+                        tk = 'hammer' if dm > 0 else 'pull'
+                        cur['tech_hint'] = tk
+                        cur['tech_confidence'] = 0.82
+                        cur['tech_reason'] = f'legato pitch change ({dm:+d} st) within continuous voiced span (no pluck onset)'
+                        tech_counts[tk] = tech_counts.get(tk, 0) + 1
+                        continue
+                    elif gap <= 0.032 and abs(dm) <= 4 and onset_rel < 0.48 and atk_hf < max(0.08, med_hf * 1.3):
+                        tk = 'hammer' if dm > 0 else 'pull'
+                        cur['tech_hint'] = tk
+                        cur['tech_confidence'] = round(max(0.55, min(0.80, 0.85 - onset_rel)), 2)
+                        cur['tech_reason'] = f'soft-onset legato transition ({dm:+d} st, onset={onset_rel:.2f}x median)'
+                        tech_counts[tk] = tech_counts.get(tk, 0) + 1
+                        continue
+
+            # 2. Slap / Pop: sharp metallic high-frequency fret-clank attack (1.8-8 kHz) + strong transient
+            hf_thresh = max(0.06, min(0.22, med_hf * 2.2))
+            if atk_hf >= hf_thresh and cur['peak_db'] >= p98_db - 18.0 and (onset_rel >= 1.10 or atk_hf >= 0.14):
+                is_pop = cur['midi_hint'] >= 45 or (cur['midi_hint'] >= 40 and atk_pop >= 0.10)
+                tk = 'pop' if is_pop else 'slap'
+                conf = round(min(0.95, 0.55 + 1.2 * atk_hf + 0.12 * min(2.0, onset_rel - 0.8)), 2)
+                cur['tech_hint'] = tk
+                cur['tech_confidence'] = conf
+                cur['tech_reason'] = f'bright percussive attack (hf={atk_hf:.2f}, pop_band={atk_pop:.2f}, onset={onset_rel:.2f}x)'
+                tech_counts[tk] = tech_counts.get(tk, 0) + 1
 
     grid = {
         'source': str(a.bass.resolve()),
@@ -370,6 +427,7 @@ def main() -> None:
         'bpm_source': 'manual' if (a.bpm is not None or tmap.get('bpm')) else 'automatic_candidate',
         'alternative_bpm_candidates': [round(bpm / 2, 3), round(bpm * 2, 3)],
         'time_signature': meter,
+        'beat_groups': beat_groups,
         'meter_source': 'manual' if (a.meter or tmap.get('time_signature')) else '4/4 hypothesis; verify by listening',
         'key_fifths': key_fifths,
         'first_downbeat': round(anchor, 6),
@@ -402,21 +460,27 @@ def main() -> None:
         'bass_onset_times': [round(float(x), 6) for x in onsets],
         'pitch_hints': rough,
         'percussive_ghost_hints': ghost_hints,
+        'tech_hint_counts': tech_counts,
         'notes': (
             'Supports multi-tempo, multi-meter, multi-key, and anchored barlines via --tempo-map. '
             'Always verify tempo_segments_candidate by ear with slice_audition.py before transcribing.'
         ),
     }
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    a.out.write_text(json.dumps(grid, ensure_ascii=False, indent=2) + '\n')
+    a.out.write_text(json.dumps(grid, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     seg_note = (
         f' | MULTI-TEMPO detected ({len(tempo_segments)} segments): verify with --tempo-map!'
         if (multi_tempo_detected and not tempo_changes)
         else (f' | {len(tempo_changes)} tempo_changes, {len(meter_changes)} meter_changes, {len(key_changes)} key_changes' if (tempo_changes or meter_changes or key_changes) else '')
     )
+    tech_note = (
+        f' | tech hints: {", ".join(f"{k}={v}" for k, v in sorted(tech_counts.items()))}'
+        if tech_counts
+        else ''
+    )
     print(
         f'{a.out}: base {bpm:.2f} BPM, {len(downbeats)} bars, '
-        f'{len(rough)} rest-gated pitch hints, {len(ghost_hints)} ghost hints{seg_note}'
+        f'{len(rough)} rest-gated pitch hints, {len(ghost_hints)} ghost hints{tech_note}{seg_note}'
     )
 
 

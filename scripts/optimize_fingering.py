@@ -9,49 +9,34 @@ Enforces real-world bass fingering principles:
 4. Motif fingering consistency across parallel measures (e.g. M61 A8-A8-A4 -> M63 A8-A8-A6-A4).
 5. Avoid awkward cross-string backward stretches and same-finger adjacent-string hops (e.g. A6->D3->E3).
 """
-import argparse, copy, json, math, sys
+import argparse, copy, json, sys
 from fractions import Fraction
 from pathlib import Path
 
-D = 960
-TUNINGS = {
-    'EADG': [43, 38, 33, 28],
-    'DADG': [43, 38, 33, 26],
-    'DROP_D': [43, 38, 33, 26],
-    'EB': [42, 37, 32, 27],
-    'HALF_STEP_DOWN': [42, 37, 32, 27],
-    'DGCF': [41, 36, 31, 26],
-    'D_STANDARD': [41, 36, 31, 26],
-    'BEADG': [43, 38, 33, 28, 23],
-    'AEADG': [43, 38, 33, 28, 21],
-    'DROP_A': [43, 38, 33, 28, 21],
-    'BEADGC': [48, 43, 38, 33, 28, 23],
-}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timeline as tl  # noqa: E402
+
+D = tl.D
+TUNINGS = tl.TUNINGS
 CONNECTED_TECH = {'slide_up', 'slide_down', 'hammer', 'pull'}
 
 
 def _ticks(n) -> int:
-    return int(Fraction(str(n)).limit_denominator(960) * D)
+    return tl.ticks(n)
 
 
 def resolve_opens(obj: dict, tuning_arg: str | None = None, open_midi_arg: str | None = None) -> tuple[str, list[int]]:
-    raw_open = open_midi_arg or obj.get('open_midi')
-    tuning = (tuning_arg or obj.get('tuning', 'EADG')).upper()
-    if raw_open:
-        if isinstance(raw_open, str):
-            opens = [int(x.strip()) for x in raw_open.split(',') if x.strip()]
-        else:
-            opens = [int(x) for x in raw_open]
-        return tuning, opens
-    if tuning not in TUNINGS:
-        raise ValueError(f'Unknown tuning {tuning}; choose from {sorted(TUNINGS)} or set open_midi')
-    return tuning, TUNINGS[tuning]
+    return tl.resolve_opens(obj, tuning_arg, open_midi_arg)
 
 
-def candidate_Assignments(midi_val: int, opens: list[int], locked_sf: tuple[int, int] | None = None):
+def candidate_assignments(midi_val: int, opens: list[int], locked_sf: tuple[int, int] | None = None):
     """Yield (string_1based, fret, box_p, stretch_cost) states for a single note."""
     if locked_sf is not None:
         st, fr = locked_sf
+        if not (1 <= st <= len(opens) and 0 <= fr <= 24 and opens[st - 1] + fr == midi_val):
+            raise ValueError(
+                f'Locked fingering string={st}, fret={fr} contradicts MIDI {midi_val} for tuning {opens}'
+            )
         if fr == 0:
             for p in range(1, 15):
                 yield (st, 0, p, 0.0)
@@ -183,26 +168,12 @@ def transition_cost(
 
 
 def _build_timeline(obj: dict) -> tuple[dict[int, int], list[int]]:
-    sig = obj.get('time_signature', [4, 4])
-    meters = {1: sig}
-    for c in obj.get('meter_changes', []):
-        meters[int(c['measure'])] = c['time_signature']
-    pickup_beats = obj.get('pickup_beats', 0)
-    pickup_ticks = _ticks(pickup_beats) if pickup_beats else 0
-
-    events = obj.get('events', [])
-    max_m = max([1, int(obj.get('measure_count', 0)), *meters] + [int(e['measure']) for e in events if int(e['measure']) >= 1])
-    starts = [0]
-    m_nums = []
-    if pickup_ticks > 0:
-        m_nums.append(0)
-        starts.append(pickup_ticks)
-    cur = sig
-    for m in range(1, max_m + 1):
-        cur = meters.get(m, cur)
-        m_nums.append(m)
-        starts.append(starts[-1] + _ticks(Fraction(cur[0] * 4, cur[1])))
-    return {m: idx for idx, m in enumerate(m_nums)}, starts
+    probe = dict(obj)
+    if not probe.get('bpm'):
+        probe['bpm'] = 120
+    bars = tl.build_timeline(probe)
+    starts = [b['start_tick'] for b in bars] + [bars[-1]['end_tick']]
+    return {b['measure']: idx for idx, b in enumerate(bars)}, starts
 
 
 def optimize_events(
@@ -218,6 +189,12 @@ def optimize_events(
         return out_obj, []
 
     tuning, opens = resolve_opens(out_obj, tuning_arg, open_midi_arg)
+    if tuning_arg is not None:
+        out_obj['tuning'] = tuning
+    if open_midi_arg is not None:
+        out_obj['open_midi'] = list(opens)
+        if tuning_arg is None and tuning not in TUNINGS:
+            out_obj['tuning'] = f'CUSTOM_{len(opens)}STR'
     m_to_idx, starts = _build_timeline(out_obj)
 
     # Index events with start/end ticks, preserving original order mapping
@@ -251,7 +228,7 @@ def optimize_events(
                 else None
             )
             states = []
-            for st, fr, p, stretch in candidate_Assignments(midi_val, opens, locked):
+            for st, fr, p, stretch in candidate_assignments(midi_val, opens, locked):
                 nc = node_cost(st, fr, p, stretch, midi_val, dur_beats, opens)
                 states.append(
                     {
@@ -271,13 +248,22 @@ def optimize_events(
             # Multi-note double-stop / chord: find distinct strings sharing a single hand box p
             per_note = []
             for _, _, midi_val, orig_idx, ev in items:
-                opts = []
-                for st_idx, open_m in enumerate(opens):
-                    fr = midi_val - open_m
-                    if 0 <= fr <= 24:
-                        opts.append((orig_idx, st_idx + 1, fr, midi_val))
-                if not opts:
-                    raise ValueError(f'Chord note MIDI {midi_val} unplayable in tuning {tuning}')
+                if respect_locks and ev.get('lock_fingering') and 'string' in ev and 'fret' in ev:
+                    st, fr = int(ev['string']), int(ev['fret'])
+                    if not (1 <= st <= len(opens) and 0 <= fr <= 24 and opens[st - 1] + fr == midi_val):
+                        raise ValueError(
+                            f'Locked chord note at measure {ev["measure"]} beat {ev["beat"]}: '
+                            f'string={st}, fret={fr} contradicts MIDI {midi_val} in tuning {tuning} {opens}'
+                        )
+                    opts = [(orig_idx, st, fr, midi_val)]
+                else:
+                    opts = []
+                    for st_idx, open_m in enumerate(opens):
+                        fr = midi_val - open_m
+                        if 0 <= fr <= 24:
+                            opts.append((orig_idx, st_idx + 1, fr, midi_val))
+                    if not opts:
+                        raise ValueError(f'Chord note MIDI {midi_val} unplayable in tuning {tuning}')
                 per_note.append(opts)
 
             combos = [[]]
@@ -317,7 +303,11 @@ def optimize_events(
                             }
                         )
             if not states:
-                raise ValueError(f'Simultaneous chord at tick {step["start"]} has no playable fret span <= 4 frets')
+                ev0 = items[0][4]
+                raise ValueError(
+                    f'Simultaneous chord at measure {ev0["measure"]} beat {ev0["beat"]} has no playable '
+                    'distinct-string fingering within a <= 4-fret span'
+                )
             trellis.append(states)
 
     # Two-pass Viterbi: Pass 1 finds global trajectory; Pass 2 adds parallel-bar motif consistency bonus
@@ -328,7 +318,6 @@ def optimize_events(
         for j, st in enumerate(trellis[0]):
             bonus = 0.0
             if motif_memory:
-                m_num = events[st['assign'][0][0]]['measure']
                 beat_key = int(round(float(Fraction(str(events[st['assign'][0][0]]['beat']))) * 4))
                 pref = motif_memory.get((st['lead_m'], beat_key))
                 if pref == (st['lead_s'], st['lead_f']):
@@ -349,14 +338,40 @@ def optimize_events(
                     if pref == (cur_s['lead_s'], cur_s['lead_f']):
                         bonus = -0.65
                 nc = cur_s['node_cost'] + bonus
+                cur_conn = [
+                    (c_s, c_m, events[orig_idx].get('tech', 'normal'))
+                    for orig_idx, c_s, _c_f, c_m in cur_s['assign']
+                    if events[orig_idx].get('tech', 'normal') in CONNECTED_TECH
+                ]
+                is_adjacent = steps[t]['start'] == steps[t - 1]['end']
                 best_val = 1e12
                 best_i = 0
                 for i, prv_s in enumerate(prev_list):
-                    tc = transition_cost(
-                        prv_s['lead_s'], prv_s['lead_f'], prv_s['p'], prv_s['lead_m'],
-                        cur_s['lead_s'], cur_s['lead_f'], cur_s['p'], cur_s['lead_m'],
-                        gap_beats, cur_s['tech'],
-                    )
+                    if cur_conn:
+                        if not is_adjacent:
+                            tc = 1e9
+                        else:
+                            prv_by_str = {p_s: p_m for _oi, p_s, _p_f, p_m in prv_s['assign']}
+                            valid_conn = True
+                            for c_s, c_m, c_tk in cur_conn:
+                                if c_s not in prv_by_str:
+                                    valid_conn = False
+                                    break
+                                p_m = prv_by_str[c_s]
+                                if c_m == p_m or (c_m > p_m) != (c_tk in ('slide_up', 'hammer')):
+                                    valid_conn = False
+                                    break
+                            if not valid_conn:
+                                tc = 1e9
+                            else:
+                                is_slide = any(c_tk in ('slide_up', 'slide_down') for _, _, c_tk in cur_conn)
+                                tc = (0.20 if is_slide else 0.45) * abs(cur_s['p'] - prv_s['p'])
+                    else:
+                        tc = transition_cost(
+                            prv_s['lead_s'], prv_s['lead_f'], prv_s['p'], prv_s['lead_m'],
+                            cur_s['lead_s'], cur_s['lead_f'], cur_s['p'], cur_s['lead_m'],
+                            gap_beats, cur_s['tech'],
+                        )
                     cand = dp_cost[t - 1][i] + tc + nc
                     if cand < best_val:
                         best_val = cand
@@ -365,6 +380,8 @@ def optimize_events(
                 backptr[t][j] = best_i
 
         last_j = min(range(len(trellis[-1])), key=lambda j: dp_cost[-1][j])
+        if dp_cost[-1][last_j] >= 1e8:
+            raise ValueError('No valid fingering path satisfies all connected slide/hammer/pull pitch-direction constraints')
         chosen = [None] * len(trellis)
         cur_j = last_j
         for t in range(len(trellis) - 1, -1, -1):
@@ -421,6 +438,8 @@ def _explain_diff(old_s: int, old_f: int, new_s: int, new_f: int, box_p: int) ->
 
 
 def main() -> None:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('events', type=Path, help='Input events.json')
     p.add_argument('--out', type=Path, help='Write optimized events.json (or use --in-place)')
@@ -430,7 +449,7 @@ def main() -> None:
     p.add_argument('--open-midi', help='Custom open-string MIDI pitches, e.g. 43,38,33,26')
     a = p.parse_args()
 
-    obj = json.loads(a.events.read_text())
+    obj = json.loads(a.events.read_text(encoding='utf-8'))
     is_list = isinstance(obj, list)
     wrapped = {'events': obj} if is_list else obj
 
@@ -452,7 +471,7 @@ def main() -> None:
         if dest:
             payload = opt_obj['events'] if is_list else opt_obj
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+            dest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             print(f'Wrote ergonomically fingered events to {dest}')
 
 

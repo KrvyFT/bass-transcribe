@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """List candidate bass and backing stems, preferring lossless stems when deduplicating."""
-import argparse, json, os, re, sys, unicodedata
+import argparse, json, re, sys, unicodedata
 from pathlib import Path
 
 AUDIO = {'.wav', '.flac', '.mp3', '.m4a', '.ogg', '.opus', '.aiff', '.aif', '.aac'}
@@ -27,14 +27,6 @@ def key(s: str) -> str:
 
 
 def detect_audio_python() -> str:
-    candidates = [
-        os.environ.get('BASS_TRANSCRIBE_PYTHON'),
-        str(Path.home() / 'Projects/UVR6/.venv/bin/python'),
-        sys.executable,
-    ]
-    for c in candidates:
-        if c and Path(c).is_file() and os.access(c, os.X_OK):
-            return str(Path(c))
     return sys.executable
 
 
@@ -58,12 +50,12 @@ def deduplicate_same_stem(candidates: list[Path], main_folder: Path) -> list[Pat
             len(p.name),
         ),
     )
-    # Only collapse if top candidate is strictly preferable (e.g. lossless vs lossy, or main dir vs work copy)
-    if len(lossless) == 1:
-        return lossless
+    # Only collapse if top candidate is strictly preferable (e.g. main dir vs work copy, or lossless extension rank)
     main_only = [p for p in pool if p.parent == main_folder]
     if len(main_only) == 1:
         return main_only
+    if main_only:
+        pool = main_only
     by_ext = [p for p in pool if p.suffix.lower() == ranked[0].suffix.lower()]
     if len(by_ext) == 1:
         return by_ext
@@ -71,6 +63,8 @@ def deduplicate_same_stem(candidates: list[Path], main_folder: Path) -> list[Pat
 
 
 def main() -> None:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     a = parser.parse_args()
@@ -94,25 +88,56 @@ def main() -> None:
         elif POS.search(name):
             bass.append(p)
 
+    mix_all = [p for p in files if p not in bass and p not in backing]
     eligible = bass
+    eligible_backing = backing
+    eligible_mix = mix_all
     if source.is_file():
+        src_key = key(source.stem)
         if source in bass:
             eligible = [source]
-        elif not (NEG.search(norm(source.stem)) or POS.search(norm(source.stem))):
-            matching = [p for p in bass if key(p.stem) == key(source.stem)]
-            # A generic work/bass.wav can belong to a prior unrelated song; don't assume if ambiguous.
+        else:
+            matching = [p for p in bass if src_key and key(p.stem) == src_key]
+            # A generic work/bass.wav can belong to a prior unrelated song; only fall back if it is the sole bass stem.
             eligible = matching or ([p for p in bass if norm(p.stem) == 'bass'] if len(bass) == 1 else [])
+        if source in backing:
+            eligible_backing = [source]
+        elif src_key:
+            eligible_backing = [p for p in backing if key(p.stem) == src_key]
+        else:
+            eligible_backing = [p for p in backing if not key(p.stem)]
+        if source in mix_all:
+            eligible_mix = [source]
+        elif src_key:
+            eligible_mix = [p for p in mix_all if key(p.stem) == src_key]
+        else:
+            eligible_mix = [p for p in mix_all if not key(p.stem)]
 
     eligible = deduplicate_same_stem(eligible, folder)
     unique = eligible[0] if len(eligible) == 1 else None
-    status = 'reuse' if unique else ('ambiguous' if bass else 'no_bass_stem')
-    backing_dedup = deduplicate_same_stem(backing, folder)
+    if unique:
+        status = 'reuse'
+    elif len(eligible) > 1:
+        status = 'ambiguous'
+    elif not files:
+        status = 'no_audio'
+    else:
+        status = 'no_bass_stem'
+    missing_inputs = []
+    if not unique:
+        missing_inputs.append('bass_stem')
+    if not eligible_mix and not eligible_backing:
+        missing_inputs.append('original_mix')
+    backing_dedup = deduplicate_same_stem(eligible_backing, folder)
     print(
         json.dumps(
             {
                 'status': status,
+                'needs_user_audio': bool(missing_inputs),
+                'missing_inputs': missing_inputs,
                 'bass_stem': str(unique) if unique else None,
                 'bass_candidates': [str(p) for p in bass],
+                'mix_candidates': [str(p) for p in eligible_mix],
                 'backing_candidates': [str(p) for p in backing],
                 'preferred_backing': str(backing_dedup[0]) if len(backing_dedup) == 1 else None,
                 'audio_files': [str(p) for p in files],
